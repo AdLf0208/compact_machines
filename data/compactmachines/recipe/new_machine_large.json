@@ -1,0 +1,23 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "category": "misc",
+  "key": {
+    "E": "compactmachines:enlarging_module",
+    "P": "#c:gems/diamond",
+    "S": "compactmachines:shrinking_module",
+    "W": "compactmachines:wall"
+  },
+  "pattern": [
+    "WWW",
+    "EPS",
+    "WWW"
+  ],
+  "result": {
+    "components": {
+      "compactmachines:machine_color": "#211B2E",
+      "compactmachines:room_template": "compactmachines:large"
+    },
+    "count": 1,
+    "id": "compactmachines:new_machine"
+  }
+}

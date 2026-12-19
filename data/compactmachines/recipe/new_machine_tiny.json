@@ -1,0 +1,23 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "category": "misc",
+  "key": {
+    "E": "compactmachines:enlarging_module",
+    "P": "#c:ingots/copper",
+    "S": "compactmachines:shrinking_module",
+    "W": "compactmachines:wall"
+  },
+  "pattern": [
+    "WWW",
+    "EPS",
+    "WWW"
+  ],
+  "result": {
+    "components": {
+      "compactmachines:machine_color": "#C95B13",
+      "compactmachines:room_template": "compactmachines:tiny"
+    },
+    "count": 1,
+    "id": "compactmachines:new_machine"
+  }
+}

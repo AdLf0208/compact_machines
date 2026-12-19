@@ -16,25 +16,30 @@
 //! Diagnostics are the recorded loss: the SDK has no logger a package may reach, so the 0.1.0
 //! `log::info!`/`log::warn!` lines are dropped (`notes.md`, migration trap 4).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use mod_api::{
-    BlockClick, BlockEntityPart, BlockEntityTickEvent, BlockEntityTickReply, BlockEntityTicksEvent,
-    BlockKey, BlockPart, BlockState, BlockUpdateFlags, BreakBlockEvent, Command, CommandArgument,
-    CommandArgumentValue, CommandSource, Component, Flow, Host, HostSide, Identifier,
+    ActiveEffect, AttachmentCodec, AttachmentError, AttachmentType, BlockClick, BlockEntityPart,
+    BlockEntityTickEvent, BlockEntityTickReply, BlockEntityTicksEvent, BlockKey, BlockPart,
+    BlockState, BlockUpdateFlags, BoolGameRuleKey, BreakBlockEvent, ChunkAccess, ChunkGenerator,
+    Command, CommandArgument, CommandArgumentValue, CommandSource, Component, Compound, ConfigPath,
+    DimensionSettings, EffectKey, Flow, GameMode, Holder, Host, HostSide, Identifier,
     InteractionResult, ItemKey, ItemPart, ItemStack, LevelRef, LootDropsEvent,
-    OnBlockPlacedByEvent, PlayerRef, Registrar, RightClickBlockEvent, RunModCommandEvent,
-    ServerHost, ServerTickEvent, ServerTickPhase, Tag, Text, TicketController, TicketOwner,
-    UseItemEvent, UseItemOnEvent, ValidateTicketsEvent, WorldLifecycleEvent, WorldPhase,
+    OnBlockPlacedByEvent, PlayerRef, PlayerTickPostEvent, Registrar, RightClickBlockEvent,
+    RunModCommandEvent, ServerHost, ServerTickEvent, ServerTickPhase, Tag, Text, TicketController,
+    TicketOwner, UseItemEvent, UseItemOnEvent, ValidateTicketsEvent, WorldLifecycleEvent,
+    WorldPhase,
 };
 
 use crate::runtime::{
-    Binding, Command as RoomCommand, Enter, MACHINE_COLOR_COMPONENT, MAX_ENTRY_DEPTH,
-    ROOM_CODE_COMPONENT, ROOM_TEMPLATE_COMPONENT, Rng, RoomBox, Store, Template,
+    Binding, Command as RoomCommand, DAMAGE_OOB_DEFAULT, DeviceConfig, Enter, EscapeRules,
+    MACHINE_COLOR_COMPONENT, OOB_EFFECT_TICKS, OOB_EFFECTS, OobMode, ROOM_CODE_COMPONENT,
+    ROOM_TEMPLATE_COMPONENT, Rng, RoomBox, RoomDebugInfo, Store, Template, attachment_line,
+    oob_damage, oob_damages, oob_escapes, oob_join_escapes,
 };
 
 /// The machine block (a machine bound to a room).
@@ -50,6 +55,19 @@ const MACHINE_TYPE: &str = "machine";
 /// The room registry, beside the world so a backup carries it.
 const STORE_DIR: &str = "compactmachines";
 const STORE_FILE: &str = "rooms.dat";
+/// The compact dimension every room lives in: upstream has one compact world, not a
+/// dimension per machine.
+const COMPACT_WORLD: &str = "compactmachines:compact_world";
+/// The compact dimension's chunk generator, registered in [`declare`]: the jar's
+/// flat level, 48 layers of `machine_void_air`.
+const COMPACT_GENERATOR: &str = "compactmachines:void";
+/// The jar's filler block for the compact level (`VoidAirBlock`, an `AirBlock`): the
+/// whole level is this, and a room is carved into it.
+const MACHINE_VOID_AIR: &str = "compactmachines:machine_void_air";
+/// The jar's one compact-world biome (`data/.../worldgen/biome/machine.json`).
+const MACHINE_BIOME: &str = "compactmachines:machine";
+/// The PSD's options, in the game's `config/` folder (owned by this mod's id).
+const CONFIG_FILE: &str = "compactmachines.conf";
 /// Write at most once a second; a crash loses at most that much.
 const SAVE_INTERVAL_TICKS: u64 = 20;
 /// A room that is not ready this long (its chunks never load, or every site it tries is taken)
@@ -78,9 +96,107 @@ const USAGE_TELEPORT: &str = "compactmachines teleport <code:text>";
 static MACHINE_KEY: OnceLock<BlockKey> = OnceLock::new();
 static NEW_MACHINE_KEY: OnceLock<BlockKey> = OnceLock::new();
 static SOLID_WALL_KEY: OnceLock<BlockKey> = OnceLock::new();
+static VOID_AIR_KEY: OnceLock<BlockKey> = OnceLock::new();
 static PSD_KEY: OnceLock<ItemKey> = OnceLock::new();
 /// This package's own chunk-ticket controller (registered once, in `register`).
 static TICKETS: OnceLock<TicketController> = OnceLock::new();
+/// The out-of-bounds rule, `compactmachines:damage_oob` (the jar's
+/// `compactmachines.damage_oob`, default true), registered once in [`declare`].
+static DAMAGE_OOB_KEY: OnceLock<BoolGameRuleKey> = OnceLock::new();
+/// The escape half's three rules (`CMGameRules`' `allow_*_oob`): a player in the
+/// filler stays only if their game mode's rule is on. The jar's defaults are in
+/// [`EscapeRules::DEFAULTS`]; registered once in [`declare`].
+static ALLOW_SURVIVAL_OOB_KEY: OnceLock<BoolGameRuleKey> = OnceLock::new();
+static ALLOW_CREATIVE_OOB_KEY: OnceLock<BoolGameRuleKey> = OnceLock::new();
+static ALLOW_SPECTATOR_OOB_KEY: OnceLock<BoolGameRuleKey> = OnceLock::new();
+/// The three effects the out-of-bounds rule gives, in the jar's order
+/// ([`OOB_EFFECTS`]: nausea first, whose presence suppresses the rest).
+static OOB_EFFECT_KEYS: OnceLock<[EffectKey; 3]> = OnceLock::new();
+
+/// The jar's `CURRENT_ROOM_CODE` / `CURRENT_ROOM_DEBUG_INFO` player attachments
+/// (`CMDataAttachments`): the room the join handler found the player in, kept on
+/// the player. The jar's preview overlay and room-upgrade UI are their client
+/// readers; this port reads them from `/compactmachines info` (the client half
+/// stays not ported). `sync: false`: nothing on a client reads them here.
+static CURRENT_ROOM_CODE: AttachmentType<Option<String>> = AttachmentType {
+    namespace: "compactmachines",
+    name: "current_room_code",
+    default: no_room_code,
+    codec: Some(AttachmentCodec {
+        encode: encode_room_code,
+        decode: decode_room_code,
+    }),
+    copy_on_death: false,
+    sync: false,
+};
+static CURRENT_ROOM_DEBUG_INFO: AttachmentType<RoomDebugInfo> = AttachmentType {
+    namespace: "compactmachines",
+    name: "current_room_debug_info",
+    default: RoomDebugInfo::default,
+    codec: Some(AttachmentCodec {
+        encode: encode_debug_info,
+        decode: decode_debug_info,
+    }),
+    copy_on_death: false,
+    sync: false,
+};
+
+/// The jar's default for `CURRENT_ROOM_CODE` is null.
+fn no_room_code() -> Option<String> {
+    None
+}
+
+/// A compound field by its UTF-8 key (the map is keyed by Java's UTF-16
+/// `JavaString`), the idiom the other ports use.
+fn tag_of<'a>(nbt: &'a Compound, key: &str) -> Option<&'a Tag> {
+    let units: Vec<u16> = key.encode_utf16().collect();
+    nbt.iter()
+        .find(|(name, _)| name.0 == units)
+        .map(|(_, tag)| tag)
+}
+
+/// `CURRENT_ROOM_CODE`'s saved form: the code under one key (absent = null).
+fn encode_room_code(code: &Option<String>) -> Result<Compound, AttachmentError> {
+    let mut out = Compound::new();
+    if let Some(code) = code {
+        out.insert("room_code".into(), Tag::String(code.as_str().into()));
+    }
+    Ok(out)
+}
+
+fn decode_room_code(data: &Compound) -> Result<Option<String>, AttachmentError> {
+    match tag_of(data, "room_code") {
+        Some(Tag::String(code)) => Ok(Some(code.to_string_lossy())),
+        None => Ok(None),
+        _ => Err(AttachmentError::Decode),
+    }
+}
+
+/// `CURRENT_ROOM_DEBUG_INFO`'s saved form (`RoomDebugInformation.CODEC`): the
+/// room code and the owner.
+fn encode_debug_info(info: &RoomDebugInfo) -> Result<Compound, AttachmentError> {
+    let mut out = Compound::new();
+    out.insert("room_code".into(), Tag::String(info.code.as_str().into()));
+    let owner = info.owner.to_string();
+    out.insert("owner".into(), Tag::String(owner.as_str().into()));
+    Ok(out)
+}
+
+fn decode_debug_info(data: &Compound) -> Result<RoomDebugInfo, AttachmentError> {
+    let code = match tag_of(data, "room_code") {
+        Some(Tag::String(code)) => code.to_string_lossy(),
+        _ => return Err(AttachmentError::Decode),
+    };
+    let owner = match tag_of(data, "owner") {
+        Some(Tag::String(owner)) => owner
+            .to_string_lossy()
+            .parse::<u128>()
+            .map_err(|_| AttachmentError::Decode)?,
+        None => 0,
+        _ => return Err(AttachmentError::Decode),
+    };
+    Ok(RoomDebugInfo { code, owner })
+}
 
 /// `Block.UPDATE_ALL` (`UPDATE_NEIGHBORS | UPDATE_CLIENTS`), what a placed block uses.
 fn shell_flags() -> BlockUpdateFlags {
@@ -225,6 +341,8 @@ fn admit(pending: &mut Vec<PendingEntry>, entry: PendingEntry) -> bool {
 
 struct Core {
     world: Option<PathBuf>,
+    /// The PSD's options, read from `config/compactmachines.conf` at world open.
+    config: DeviceConfig,
     store: Store,
     rng: Rng,
     /// Teleports to run at the next tick's end.
@@ -233,6 +351,9 @@ struct Core {
     entries: Vec<PendingEntry>,
     /// The binding of a machine that just broke, for its item's drop.
     broken: HashMap<(String, [i32; 3]), Binding>,
+    /// Rooms whose site is validated and whose shell only the compact level's own
+    /// tick can write (a write to a level that is not in place is refused).
+    ready_to_build: HashSet<String>,
     /// When each player's PSD becomes usable again, in ticks.
     cooldown: HashMap<u128, u64>,
     dirty: bool,
@@ -247,11 +368,13 @@ impl Default for Core {
             .map_or(0x5eed_1234, |elapsed| elapsed.as_nanos() as u64);
         Core {
             world: None,
+            config: DeviceConfig::DEFAULTS,
             store: Store::new(),
             rng: Rng::new(seed),
             teleports: Vec::new(),
             entries: Vec::new(),
             broken: HashMap::new(),
+            ready_to_build: HashSet::new(),
             cooldown: HashMap::new(),
             dirty: false,
             ticks: 0,
@@ -269,6 +392,23 @@ fn core() -> MutexGuard<'static, Option<Core>> {
 
 fn store_path(world: &Path) -> PathBuf {
     world.join(STORE_DIR).join(STORE_FILE)
+}
+
+/// Read the PSD's options from `config/compactmachines.conf`, in the game's config
+/// folder through the pin's checked file service (API 26). A missing or unreadable
+/// file is the jar's defaults; a bad line keeps that key's default
+/// ([`DeviceConfig::parse`] reports it, and the port has no logger to print it).
+fn load_device_config(host: &mut dyn ServerHost) -> DeviceConfig {
+    let Ok(path) = ConfigPath::new(CONFIG_FILE) else {
+        return DeviceConfig::DEFAULTS;
+    };
+    let Ok(bytes) = host.config_files().read(&path) else {
+        return DeviceConfig::DEFAULTS;
+    };
+    let Ok(text) = String::from_utf8(bytes) else {
+        return DeviceConfig::DEFAULTS;
+    };
+    DeviceConfig::parse(&text).0
 }
 
 /// Load the room registry from `<world>/compactmachines/rooms.dat`.
@@ -330,9 +470,11 @@ fn ensure_world(host: &mut dyn ServerHost) {
         return;
     }
     state.store = load_store(&dir);
+    state.config = load_device_config(host);
     state.teleports.clear();
     state.entries.clear();
     state.broken.clear();
+    state.ready_to_build.clear();
     state.cooldown.clear();
     state.dirty = false;
     state.ticks = 0;
@@ -356,6 +498,7 @@ fn close_world(save: bool) {
         state.teleports.clear();
         state.entries.clear();
         state.broken.clear();
+        state.ready_to_build.clear();
         state.cooldown.clear();
         state.dirty = false;
     }
@@ -417,12 +560,325 @@ fn block_at(host: &dyn Host, level: LevelRef, pos: [i32; 3]) -> Option<BlockKey>
     level.block(host, pos)
 }
 
-/// The three air blocks' keys, resolved once per site check.
+/// The air-like blocks a room's site may hold: the three vanilla airs and the jar's
+/// own `machine_void_air` (the compact level's filler, an `AirBlock`).
 fn air_keys(host: &dyn Host) -> Vec<BlockKey> {
-    ["minecraft:air", "minecraft:cave_air", "minecraft:void_air"]
-        .into_iter()
-        .filter_map(|id| host.block_key(id))
-        .collect()
+    [
+        "minecraft:air",
+        "minecraft:cave_air",
+        "minecraft:void_air",
+        MACHINE_VOID_AIR,
+    ]
+    .into_iter()
+    .filter_map(|id| host.block_key(id))
+    .collect()
+}
+
+// ---------------------------------------------------------------------------
+// The compact dimension
+// ---------------------------------------------------------------------------
+
+/// The compact dimension's terrain: the jar's flat level, 48 layers of
+/// `machine_void_air` (its dimension JSON: one flat layer of that block at the
+/// dimension type's height). A room's shell and interior are written over it by
+/// [`build_shell`], so the generator places no other geometry, asks for no vanilla
+/// stage and spawns no vanilla mobs.
+struct CompactGenerator;
+
+impl ChunkGenerator for CompactGenerator {
+    fn build_terrain(&self, chunk: &mut dyn ChunkAccess) {
+        let Some(filler) = VOID_AIR_KEY.get().copied() else {
+            return;
+        };
+        let state = chunk.state(filler);
+        let pos = chunk.pos();
+        let min_y = chunk.min_y();
+        let top = min_y + chunk.height();
+        let (min_x, min_z) = (pos.x * 16, pos.z * 16);
+        for x in min_x..min_x + 16 {
+            for z in min_z..min_z + 16 {
+                for y in min_y..top {
+                    chunk.set_block([x, y, z], state);
+                }
+            }
+        }
+    }
+}
+
+/// The compact dimension's settings, read from the jar's own files at the gate:
+/// `dimension_type/compact_world.json` (height 48, min_y 0, logical height 48,
+/// skylight, no ceiling, no raids, no beds, fixed time) and
+/// `dimension/compact_world.json` (the flat 48-layer generator, the machine biome).
+/// The room grid lives inside it at y=1 ([`crate::runtime::ROOM_BASE`]).
+fn compact_settings() -> DimensionSettings {
+    DimensionSettings {
+        min_y: 0,
+        height: 48,
+        logical_height: 48,
+        has_skylight: true,
+        has_ceiling: false,
+        generator: COMPACT_GENERATOR.to_owned(),
+        biome: MACHINE_BIOME.to_owned(),
+        has_fixed_time: true,
+        skybox: "overworld".to_owned(),
+        day_cycle: "none".to_owned(),
+        can_start_raid: false,
+        bed_can_sleep: "never".to_owned(),
+        bed_can_set_spawn: "never".to_owned(),
+        ..DimensionSettings::default()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Out-of-bounds handling in the compact level
+// ---------------------------------------------------------------------------
+
+/// The game-mode family the escape rule reads (`handlePlayerMaybeEscaped`'s
+/// switch): adventure shares survival's rule.
+fn oob_mode(mode: GameMode) -> OobMode {
+    match mode {
+        GameMode::Creative => OobMode::Creative,
+        GameMode::Spectator => OobMode::Spectator,
+        GameMode::Survival | GameMode::Adventure => OobMode::Survival,
+    }
+}
+
+/// One boolean game rule's value in `level`, or `default` when the rule was not
+/// registered (the red-first package) or the level has no answer.
+fn rule_bool(
+    host: &dyn Host,
+    level: LevelRef,
+    key: Option<BoolGameRuleKey>,
+    default: bool,
+) -> bool {
+    key.and_then(|key| level.game_rule_bool(host, key))
+        .unwrap_or(default)
+}
+
+/// The jar's out-of-bounds handler for one ticking player
+/// (`VoidAirBlock.entityInside`, read at 83eaf43a): in the compact level,
+/// standing in the void filler, a player the `compactmachines:damage_oob` rule
+/// covers who is not creative or spectator gets nausea, slowness and blindness
+/// (only while they have no nausea) and is hurt for `health - 1` as
+/// `minecraft:out_of_world`, which leaves half a heart; then
+/// `PlayerUtil.handlePlayerMaybeEscaped` sends them to their respawn point (or
+/// the Overworld spawn) unless their game mode's `allow_*_oob` rule allows them
+/// to stay. The damage runs first, as in the jar, and the escape runs whatever
+/// the damage rule says.
+///
+/// The jar runs this from the block's `entityInside`; at this pin that Part has
+/// no health, game-mode or game-rule read, so the rule runs from the player's
+/// own post-tick with the same per-tick inputs (the feet block is the filler).
+pub fn player_tick(host: &mut dyn ServerHost, event: &PlayerTickPostEvent) {
+    let player = event.player;
+    let Some(level) = player.level(&*host) else {
+        return;
+    };
+    if level.dimension_id() != COMPACT_WORLD {
+        return;
+    }
+    let Some(pos) = player_pos(player, &*host) else {
+        return;
+    };
+    let Some(filler) = VOID_AIR_KEY.get().copied() else {
+        return;
+    };
+    if block_at(&*host, level, pos) != Some(filler) {
+        return;
+    }
+    let game_mode = player.game_mode(&*host);
+    let exempt = matches!(game_mode, Some(GameMode::Creative | GameMode::Spectator));
+    let damage_rule = rule_bool(
+        &*host,
+        level,
+        DAMAGE_OOB_KEY.get().copied(),
+        DAMAGE_OOB_DEFAULT,
+    );
+    if oob_damages(true, exempt, damage_rule)
+        && let Some(living) = host.living(player.entity())
+    {
+        if let Some(keys) = OOB_EFFECT_KEYS.get()
+            && living.effect(&*host, keys[0]).is_none()
+        {
+            for key in keys {
+                let effect = ActiveEffect::new(*key, OOB_EFFECT_TICKS, 0, false, true, true);
+                let _ = living.add_effect(host, &effect);
+            }
+        }
+        if let Some(health) = living.health(&*host)
+            && let Some(amount) = oob_damage(health)
+        {
+            let _ = player
+                .entity()
+                .hurt(host, "minecraft:out_of_world", amount, None, None);
+        }
+    }
+    let Some(mode) = game_mode.map(oob_mode) else {
+        return;
+    };
+    if oob_escapes(mode, escape_rules(&*host, level)) {
+        escape_player(host, player);
+    }
+}
+
+/// The jar's three `allow_*_oob` rules as the level holds them (`CMGameRules`);
+/// a rule the level does not answer keeps the jar's default.
+fn escape_rules(host: &dyn Host, level: LevelRef) -> EscapeRules {
+    EscapeRules {
+        allow_survival: rule_bool(
+            host,
+            level,
+            ALLOW_SURVIVAL_OOB_KEY.get().copied(),
+            EscapeRules::DEFAULTS.allow_survival,
+        ),
+        allow_creative: rule_bool(
+            host,
+            level,
+            ALLOW_CREATIVE_OOB_KEY.get().copied(),
+            EscapeRules::DEFAULTS.allow_creative,
+        ),
+        allow_spectator: rule_bool(
+            host,
+            level,
+            ALLOW_SPECTATOR_OOB_KEY.get().copied(),
+            EscapeRules::DEFAULTS.allow_spectator,
+        ),
+    }
+}
+
+/// The jar's join handler (`PlayerEventHandler.onPlayerJoinedServer`): a player
+/// who joins in the compact level inside a room gets the room recorded on them
+/// (`CURRENT_ROOM_CODE` / `CURRENT_ROOM_DEBUG_INFO` - its code and owner); one
+/// who joins outside every room is sent to `PlayerUtil.handlePlayerMaybeEscaped`,
+/// which applies the same `allow_*_oob` rules as the filler handler.
+///
+/// The room lookup is the jar's "is this player in a room" question answered by
+/// the port's registry: the feet block inside a room's interior (`Store::room_at`),
+/// where the jar asks whether the player's bounding box intersects the inner
+/// bounds.
+///
+/// The jar leaves a previous session's attachment alone when a player joins
+/// outside every room; the port removes it, so the readout never names a room
+/// the player is not in (recorded deviation).
+pub fn player_logged_in(host: &mut dyn ServerHost, event: &mod_api::PlayerLoggedInEvent<'_>) {
+    ensure_world(host);
+    let Some(player) = host.player(event.player) else {
+        return;
+    };
+    let Some(level) = player.level(&*host) else {
+        return;
+    };
+    if level.dimension_id() != COMPACT_WORLD {
+        return;
+    }
+    let Some(pos) = player_pos(player, &*host) else {
+        return;
+    };
+    let attached = {
+        let guard = core();
+        guard
+            .as_ref()
+            .and_then(|state| state.store.room_at(pos, COMPACT_WORLD))
+            .map(RoomDebugInfo::from_room)
+    };
+    attach_room(host, player, attached.as_ref());
+    let Some(mode) = player.game_mode(&*host).map(oob_mode) else {
+        return;
+    };
+    if oob_join_escapes(attached.is_some(), mode, escape_rules(&*host, level)) {
+        escape_player(host, player);
+    }
+}
+
+/// A player changed dimension: the jar clears their room history when the
+/// destination is not the compact level (`RoomEventHandler.entityChangedDimensions`
+/// -> `PlayerUtil.resetPlayerHistory`, which also saves). The pin's hook reports
+/// the move after it landed, so the reset runs on the arrival rather than on the
+/// travel event; the effect - a fresh entry chain outside the compact level - is
+/// the same. The jar leaves the current-room attachments alone, and so does this.
+pub fn player_changed_dimension(
+    host: &mut dyn ServerHost,
+    event: &mod_api::PlayerChangedDimensionEvent<'_>,
+) {
+    if event.to == COMPACT_WORLD {
+        return;
+    }
+    ensure_world(host);
+    let mut guard = core();
+    if let Some(state) = guard.as_mut() {
+        // The history is persisted state: the removal must reach the file even
+        // when nothing else changes afterwards.
+        if state.store.reset_history(event.player) {
+            state.dirty = true;
+        }
+    }
+}
+
+/// The room attachments a player carries: the code and the debug info, each
+/// only when stored (a saved value decodes once).
+fn attached_room(
+    host: &mut dyn ServerHost,
+    player: PlayerRef,
+) -> (Option<String>, Option<RoomDebugInfo>) {
+    let holder = Holder::Player(player.uuid());
+    let store = host.attachments();
+    let code = CURRENT_ROOM_CODE.get_existing(store, holder).ok().flatten();
+    let debug = CURRENT_ROOM_DEBUG_INFO
+        .get_existing(store, holder)
+        .ok()
+        .flatten();
+    // The code's own type is `Option<String>`, so its read is one `Option` deeper.
+    (code.flatten(), debug)
+}
+
+/// Records (or clears) the jar's two room attachments on a player.
+fn attach_room(host: &mut dyn ServerHost, player: PlayerRef, info: Option<&RoomDebugInfo>) {
+    let holder = Holder::Player(player.uuid());
+    let store = host.attachments();
+    match info {
+        Some(info) => {
+            let _ = CURRENT_ROOM_CODE.set(store, holder, Some(info.code.clone()));
+            let _ = CURRENT_ROOM_DEBUG_INFO.set(store, holder, info.clone());
+        }
+        None => {
+            let _ = CURRENT_ROOM_CODE.remove(store, holder);
+            let _ = CURRENT_ROOM_DEBUG_INFO.remove(store, holder);
+        }
+    }
+}
+
+/// Send a player found in the filler to their respawn point (its own dimension),
+/// or the Overworld spawn when they have none
+/// (`PlayerUtil.teleportPlayerToRespawnOrOverworld`); the arrival is the block
+/// centre with the feet at the block's y, the port's teleport convention.
+///
+/// The jar also falls back to the Overworld when the respawn dimension is not
+/// loaded; the pin opens a level nobody has entered, so that case has no need
+/// here.
+fn escape_player(host: &mut dyn ServerHost, player: PlayerRef) {
+    let respawn = player.respawn_config(&*host).flatten().map(|config| {
+        let pos = config.position.pos();
+        (
+            [pos.x, pos.y, pos.z],
+            config.position.dimension().to_string(),
+        )
+    });
+    let target = match respawn {
+        Some(target) => Some(target),
+        None => host
+            .level("minecraft:overworld")
+            .and_then(|level| level.respawn_data(&*host))
+            .map(|data| (data.pos, "minecraft:overworld".to_owned())),
+    };
+    let Some((pos, dim)) = target else {
+        return;
+    };
+    let pos = [
+        f64::from(pos[0]) + 0.5,
+        f64::from(pos[1]),
+        f64::from(pos[2]) + 0.5,
+    ];
+    let _ = player.entity().teleport_to_level(host, &dim, pos, None);
 }
 
 // ---------------------------------------------------------------------------
@@ -439,6 +895,47 @@ pub fn declare(r: &mut dyn Registrar) {
     let _ = MACHINE_KEY.set(machine);
     let _ = NEW_MACHINE_KEY.set(new_machine);
     let _ = SOLID_WALL_KEY.set(wall);
+    // The compact dimension one level of every world lives in, and the flat generator it
+    // names. Upstream has one compact world for every machine's room, so this is one
+    // dimension, not one per machine.
+    let _ = VOID_AIR_KEY.set(r.block_key(MACHINE_VOID_AIR));
+    r.register_chunk_generator("void", CompactGenerator);
+    r.register_dimension("compact_world", compact_settings());
+
+    // The jar's `damage_oob` game rule and the three effects its void filler
+    // gives: the pin's rule ids are namespaced, so the jar's
+    // `compactmachines.damage_oob` is `compactmachines:damage_oob` in the
+    // mod's own `player` category.
+    let _ = r.game_rule_category("player");
+    if let Ok(key) = r.game_rule_bool("damage_oob", "compactmachines:player", DAMAGE_OOB_DEFAULT) {
+        let _ = DAMAGE_OOB_KEY.set(key);
+    }
+    // The escape half's three rules, the jar's `allow_*_oob` (survival false,
+    // creative and spectator true), in the same `player` category.
+    let escape = EscapeRules::DEFAULTS;
+    if let Ok(key) = r.game_rule_bool(
+        "allow_survival_oob",
+        "compactmachines:player",
+        escape.allow_survival,
+    ) {
+        let _ = ALLOW_SURVIVAL_OOB_KEY.set(key);
+    }
+    if let Ok(key) = r.game_rule_bool(
+        "allow_creative_oob",
+        "compactmachines:player",
+        escape.allow_creative,
+    ) {
+        let _ = ALLOW_CREATIVE_OOB_KEY.set(key);
+    }
+    if let Ok(key) = r.game_rule_bool(
+        "allow_spectator_oob",
+        "compactmachines:player",
+        escape.allow_spectator,
+    ) {
+        let _ = ALLOW_SPECTATOR_OOB_KEY.set(key);
+    }
+    let _ = OOB_EFFECT_KEYS.set(OOB_EFFECTS.map(|id| r.effect_key(id)));
+
     // A room's chunks are held by this package's own ticket while the room is being built (the
     // player is not the one loading them any more). `validates` asks for `validate_tickets`,
     // which drops tickets a previous run left behind: an entry never survives a restart.
@@ -566,6 +1063,7 @@ impl ItemPart for ShrinkingDevice {
 }
 
 /// A PSD used in the air inside a room: leave, back to where the player came from.
+/// A sneaking use moves the room's spawn instead (upstream's PSD), so it stays.
 fn leave_room(host: &mut dyn ServerHost, uuid: u128) -> Option<InteractionResult> {
     ensure_world(host);
     let player = host.player(uuid)?;
@@ -574,6 +1072,12 @@ fn leave_room(host: &mut dyn ServerHost, uuid: u128) -> Option<InteractionResult
     let pos = player_pos(player, &*host)?;
     if on_cooldown(uuid) {
         return None;
+    }
+    // `isSecondaryUseActive` is the shift-key flag: the same read vanilla uses
+    // to skip a block's own use. The use itself still runs, so this is where a
+    // sneaking PSD use is told apart from the ordinary one.
+    if player.is_secondary_use_active(&*host).unwrap_or(false) {
+        return set_room_spawn(host, player, pos, &dimension);
     }
     let inside = {
         let guard = core();
@@ -587,8 +1091,26 @@ fn leave_room(host: &mut dyn ServerHost, uuid: u128) -> Option<InteractionResult
     let left = {
         let mut guard = core();
         let state = guard.as_mut()?;
-        state.store.leave(uuid)
+        let left = state.store.leave(uuid);
+        if left.is_some() {
+            // The popped entry is persisted state too (see finish_entry).
+            state.dirty = true;
+        }
+        left
     }?;
+    // The jar's exit write (`RoomHelper.teleportPlayerOutOfRoom`): it names the
+    // room the player returned into (the chain's next entry), or clears the
+    // attachment when the chain is empty. The jar keeps the EXITED room's code
+    // there, which the port's readout must not (recorded deviation: its join
+    // write already never names a room the player is not in).
+    let parent = {
+        let guard = core();
+        guard
+            .as_ref()
+            .and_then(|state| state.store.current_room(uuid))
+            .map(RoomDebugInfo::from_room)
+    };
+    attach_room(host, player, parent.as_ref());
     {
         let mut guard = core();
         if let Some(state) = guard.as_mut() {
@@ -600,6 +1122,39 @@ fn leave_room(host: &mut dyn ServerHost, uuid: u128) -> Option<InteractionResult
         }
     }
     start_cooldown(uuid);
+    Some(InteractionResult::Success)
+}
+
+/// A sneaking PSD use inside a room: make where the player stands the point
+/// later entries into this room arrive at. No cooldown is started: nothing
+/// moves, so there is no enter/leave double-fire to suppress.
+fn set_room_spawn(
+    host: &mut dyn ServerHost,
+    player: PlayerRef,
+    pos: [i32; 3],
+    dimension: &str,
+) -> Option<InteractionResult> {
+    let code = {
+        let guard = core();
+        guard
+            .as_ref()?
+            .store
+            .room_at(pos, dimension)
+            .map(|room| room.code.clone())?
+    };
+    let set = {
+        let mut guard = core();
+        let state = guard.as_mut()?;
+        let set = state.store.set_spawn(&code, pos);
+        if set {
+            state.dirty = true;
+        }
+        set
+    };
+    if !set {
+        return None;
+    }
+    let _ = player.tell(host, tr("rooms.compactmachines.spawnpoint_set", &[]));
     Some(InteractionResult::Success)
 }
 
@@ -659,7 +1214,7 @@ fn machine_click(host: &mut dyn ServerHost, click: &BlockClick<'_>) -> Option<In
                     template,
                     owner,
                     player_pos,
-                    &dimension,
+                    COMPACT_WORLD,
                     &mut state.rng,
                 );
                 let code = room.code.clone();
@@ -686,7 +1241,7 @@ fn machine_click(host: &mut dyn ServerHost, click: &BlockClick<'_>) -> Option<In
                 stack_template(stack),
                 0,
                 player_pos,
-                &dimension,
+                COMPACT_WORLD,
                 &mut state.rng,
             );
             let code = room.code.clone();
@@ -904,6 +1459,7 @@ pub fn server_tick(host: &mut dyn ServerHost, event: &mut ServerTickEvent<'_>) {
     // them afterwards.
     let mut waiting = Vec::new();
     for mut entry in entries {
+        open_room_level(host, &entry.code);
         match prepare_room(host, &entry.code) {
             Step::Ready => finish_entry(
                 host,
@@ -953,7 +1509,8 @@ pub fn server_tick(host: &mut dyn ServerHost, event: &mut ServerTickEvent<'_>) {
             // so a later exit is not one room behind.
             let mut guard = core();
             if let Some(state) = guard.as_mut() {
-                let _ = state.store.leave(teleport.player);
+                let popped = state.store.leave(teleport.player);
+                state.dirty |= popped.is_some();
             }
         }
     }
@@ -975,6 +1532,72 @@ fn notify(host: &mut dyn ServerHost, player: u128, line: Text) {
     }
 }
 
+/// Open a room's level when the server has it closed (nothing has visited it yet): a
+/// command in it brings it in place once and leaves it parked, which is what lets this
+/// package's chunk tickets keep it ticking. Runs from the server tick only - a player
+/// hook may not run commands at this pin.
+fn open_room_level(host: &mut dyn ServerHost, code: &str) {
+    let dim = {
+        let guard = core();
+        guard
+            .as_ref()
+            .and_then(|state| state.store.room(code))
+            .map(|room| room.dim.clone())
+    };
+    let Some(dim) = dim else {
+        return;
+    };
+    if host.level(&dim).is_some() {
+        return;
+    }
+    let _ = host
+        .commands()
+        .run_command(&format!("execute in {dim} run time query gametime"));
+}
+
+/// After a level's own tick: the compact level writes the shells of the rooms whose sites
+/// were validated while that level was not in place. `level` is the level in place for
+/// its own tick, which is exactly what a block write needs.
+pub fn level_tick_post(host: &mut dyn ServerHost, level: LevelRef) {
+    if level.dimension_id() != COMPACT_WORLD {
+        return;
+    }
+    let pending: Vec<String> = {
+        let mut guard = core();
+        match guard.as_mut() {
+            Some(state) => state.ready_to_build.drain().collect(),
+            None => return,
+        }
+    };
+    let mut retry = Vec::new();
+    for code in pending {
+        let Some((room_box, _, built, template)) = room_state(&code) else {
+            continue;
+        };
+        if built {
+            continue;
+        }
+        if build_shell(host, level, &room_box, template) {
+            {
+                let mut guard = core();
+                if let Some(state) = guard.as_mut() {
+                    state.store.set_built(&code, true);
+                    state.dirty = true;
+                }
+            }
+            hold_room(host, level, &room_box, false);
+        } else {
+            retry.push(code);
+        }
+    }
+    if !retry.is_empty() {
+        let mut guard = core();
+        if let Some(state) = guard.as_mut() {
+            state.ready_to_build.extend(retry);
+        }
+    }
+}
+
 /// Move a player to a queued destination: `Entity.teleport` with a portal's own semantics, at
 /// the block centre (x + 0.5, feet at y, z + 0.5) the 0.1.0 `/tp` line used.
 fn teleport_player(host: &mut dyn ServerHost, teleport: &Teleport) -> bool {
@@ -991,12 +1614,17 @@ fn teleport_player(host: &mut dyn ServerHost, teleport: &Teleport) -> bool {
         .teleport_to_level(host, &teleport.dim, pos, None)
 }
 
-/// A room's geometry, the level it stands in, and whether its shell exists.
-fn room_state(code: &str) -> Option<(RoomBox, String, bool)> {
+/// A room's geometry, the level it stands in, whether its shell exists, and its template.
+fn room_state(code: &str) -> Option<(RoomBox, String, bool, Template)> {
     let guard = core();
     let state = guard.as_ref()?;
     let room = state.store.room(code)?;
-    Some((state.store.room_box(code)?, room.dim.clone(), room.built))
+    Some((
+        state.store.room_box(code)?,
+        room.dim.clone(),
+        room.built,
+        room.template,
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -1013,9 +1641,9 @@ fn record_entry(
     code: &str,
     origin: [i32; 3],
     origin_dim: &str,
-    max_depth: usize,
+    config: &DeviceConfig,
 ) -> Enter {
-    store.enter(player, code, origin, origin_dim, max_depth)
+    store.enter(player, code, origin, origin_dim, config)
 }
 
 /// Ask for an entry into `code`. The player is moved only once the room's site is validated and
@@ -1055,7 +1683,7 @@ fn begin_entry(
 /// occupied was abandoned, which left the player at a destination that no longer belonged to a
 /// room (and the PSD then refused to take them back). Now the site is decided before the move.
 fn prepare_room(host: &mut dyn ServerHost, code: &str) -> Step {
-    let Some((room_box, room_dim, built)) = room_state(code) else {
+    let Some((room_box, room_dim, built, template)) = room_state(code) else {
         return Step::Gone;
     };
     if built {
@@ -1083,7 +1711,18 @@ fn prepare_room(host: &mut dyn ServerHost, code: &str) -> Step {
             if moved { Step::Wait } else { Step::Gone }
         }
         Step::Build => {
-            if build_shell(host, level, &room_box) {
+            // A write to a level that is not in place is refused by the game (a mod's
+            // `native_set_block` checks the acting level). The compact level ticks while this
+            // room's chunks are held, so its own tick writes the shell
+            // ([`level_tick_post`]); a room that shares the player's level writes here.
+            if host.dimension() != room_dim.as_str() {
+                let mut guard = core();
+                if let Some(state) = guard.as_mut() {
+                    state.ready_to_build.insert(code.to_owned());
+                }
+                return Step::Wait;
+            }
+            if build_shell(host, level, &room_box, template) {
                 {
                     let mut guard = core();
                     if let Some(state) = guard.as_mut() {
@@ -1110,7 +1749,7 @@ fn finish_entry(
     origin: [i32; 3],
     origin_dim: &str,
 ) {
-    let (entered, room_dim) = {
+    let (entered, room) = {
         let mut guard = core();
         let Some(state) = guard.as_mut() else {
             return;
@@ -1121,14 +1760,24 @@ fn finish_entry(
             code,
             origin,
             origin_dim,
-            MAX_ENTRY_DEPTH,
+            &state.config,
         );
-        let room_dim = state.store.room(code).map(|room| room.dim.clone());
-        (entered, room_dim)
+        // The entry history is persisted state: a push that does not mark the
+        // store dirty waits for the next unrelated change (or the world close)
+        // to reach the file, and a crash before that loses the chain - with an
+        // unbreakable shell and no history the PSD exit does nothing.
+        if matches!(entered, Enter::Entered { .. }) {
+            state.dirty = true;
+        }
+        let room = state
+            .store
+            .room(code)
+            .map(|room| (room.dim.clone(), RoomDebugInfo::from_room(room)));
+        (entered, room)
     };
     match entered {
         Enter::Entered { spawn } => {
-            let Some(room_dim) = room_dim else {
+            let Some((room_dim, info)) = room else {
                 return;
             };
             {
@@ -1142,6 +1791,9 @@ fn finish_entry(
                 }
             }
             if let Some(target) = host.player(player) {
+                // The jar writes both attachments on a successful entry
+                // (`RoomHelper.teleportPlayerIntoRoom`), not only at join.
+                attach_room(host, target, Some(&info));
                 let _ = target.action_bar(
                     host,
                     tr("machine.compactmachines.machine.bound_to", &[code]),
@@ -1149,7 +1801,7 @@ fn finish_entry(
             }
             start_cooldown(player);
         }
-        Enter::TooDeep => {
+        Enter::TooDeep | Enter::Loop => {
             if let Some(target) = host.player(player) {
                 let _ = target.action_bar(host, tr("compactmachines.errors.too_far_down", &[]));
             }
@@ -1202,7 +1854,7 @@ fn room_loaded(host: &dyn Host, level: LevelRef, room_box: &RoomBox) -> bool {
 
 /// Release the tickets of a room's current site (a give-up or a close).
 fn release_room(host: &mut dyn ServerHost, code: &str) {
-    let Some((room_box, room_dim, _)) = room_state(code) else {
+    let Some((room_box, room_dim, _, _)) = room_state(code) else {
         return;
     };
     let Some(level) = host.level(&room_dim) else {
@@ -1211,23 +1863,58 @@ fn release_room(host: &mut dyn ServerHost, code: &str) {
     hold_room(host, level, &room_box, false);
 }
 
-/// Write the room's one-block shell. A write that does not land waits for the next tick.
-fn build_shell(host: &mut dyn ServerHost, level: LevelRef, room_box: &RoomBox) -> bool {
+/// Write the room's shell and clear its interior, as upstream's
+/// `CompactRoomGenerator.generateRoom` does (the walls, then the inside to air - the
+/// compact level is filled with `machine_void_air`, so the interior has to be cleared).
+/// A template that declares a floor block gets it on the interior floor layer instead
+/// of the shell block (upstream writes `RoomTemplate.optionalFloor` over the room's
+/// DOWN wall bounds); the other templates keep `solid_wall` there.
+/// A write that does not land waits for the next tick.
+fn build_shell(
+    host: &mut dyn ServerHost,
+    level: LevelRef,
+    room_box: &RoomBox,
+    template: Template,
+) -> bool {
     let Some(wall) = SOLID_WALL_KEY.get().copied() else {
         return false;
     };
     let Some(wall_state) = host.block_state_default(wall) else {
         return false;
     };
+    let Some(air) = host.block_key("minecraft:air") else {
+        return false;
+    };
+    let Some(air_state) = host.block_state_default(air) else {
+        return false;
+    };
+    // The template's own floor block. A declared floor the world cannot resolve is a
+    // failed build (retried), never a silent fallback to the shell block.
+    let floor = match template.floor() {
+        Some(id) => {
+            let Some(key) = host.block_key(id) else {
+                return false;
+            };
+            let Some(state) = host.block_state_default(key) else {
+                return false;
+            };
+            Some((key, state))
+        }
+        None => None,
+    };
     let mut done = true;
-    for pos in room_box.shell_blocks() {
-        if block_at(&*host, level, pos) == Some(wall) {
+    for pos in room_box.volume_blocks() {
+        let (want, state) = if room_box.interior_contains(pos) {
+            (air, air_state)
+        } else if room_box.is_floor(pos) {
+            floor.unwrap_or((wall, wall_state))
+        } else {
+            (wall, wall_state)
+        };
+        if block_at(&*host, level, pos) == Some(want) {
             continue;
         }
-        if !matches!(
-            level.set_block(host, pos, wall_state, shell_flags()),
-            Ok(true)
-        ) {
+        if !matches!(level.set_block(host, pos, state, shell_flags()), Ok(true)) {
             done = false;
         }
     }
@@ -1356,6 +2043,39 @@ pub fn run_command(host: &mut dyn ServerHost, event: &mut RunModCommandEvent<'_>
                 None => tr("compactmachines.commands.not_in_room", &[]),
             };
             reply(host, player, text);
+            // The jar's room attachments, as the join handler recorded them. This
+            // is their own readout: the room line above answers where the feet
+            // are (the attachment can lag between a room exit and the next join),
+            // while only the attachment can say which room a join recorded and
+            // who owns it.
+            if let Some(player) = player {
+                let (code, debug) = attached_room(host, player);
+                if let Some(line) = attachment_line(code.as_deref(), debug.as_ref()) {
+                    reply(host, Some(player), Text::literal(line));
+                }
+            }
+            // The PSD's options as read from `config/compactmachines.conf`, and this
+            // player's entry depth: the harness readout of the two limits.
+            let (device, depth) = {
+                let guard = core();
+                match guard.as_ref() {
+                    Some(state) => (
+                        state.config,
+                        player.map_or(0, |p| state.store.depth(p.uuid())),
+                    ),
+                    None => (DeviceConfig::DEFAULTS, 0),
+                }
+            };
+            reply(
+                host,
+                player,
+                Text::literal(format!(
+                    "Device: max_allowed_depth = {}, allow_loops = {}, after_use = {}; entries = {depth}",
+                    device.max_allowed_depth,
+                    device.allow_loops,
+                    device.after_use.id(),
+                )),
+            );
         }
         RoomCommand::GiveNew { template } => {
             let Some(key) = item_key(host, NEW_MACHINE) else {
@@ -1544,6 +2264,37 @@ mod tests {
         assert_eq!(path, Path::new("/saves/TheWorld/compactmachines/rooms.dat"));
     }
 
+    /// The compact dimension's settings are ones the registrar and the game accept (a
+    /// refused dimension refuses the whole mod at startup), and they are the jar's own:
+    /// min_y 0, height 48, the machine biome, fixed time - with the room grid inside it
+    /// (the shell floor at y=0, the soaryn shell's top at y=46).
+    #[test]
+    fn the_compact_dimension_settings_are_valid_and_hold_the_room_grid() {
+        let settings = compact_settings();
+        assert_eq!(settings.generator, COMPACT_GENERATOR);
+        assert_eq!(settings.invalid_biome_source(), None);
+        assert_eq!(settings.invalid_field(), None);
+        assert_eq!(
+            (settings.min_y, settings.height, settings.logical_height),
+            (0, 48, 48)
+        );
+        assert_eq!(settings.biome, MACHINE_BIOME);
+        assert!(settings.has_fixed_time);
+        let floor = crate::runtime::ROOM_BASE[1] - 1;
+        let ceiling = crate::runtime::ROOM_BASE[1] + Template::Soaryn.dims()[1] as i32;
+        let top = settings.min_y + settings.height;
+        assert_eq!(floor, 0, "the shell floor is the level's bottom");
+        assert!(
+            settings.min_y <= floor,
+            "the room floor {floor} is below min_y {}",
+            settings.min_y
+        );
+        assert!(
+            ceiling < top,
+            "the soaryn ceiling {ceiling} is above the build height {top}"
+        );
+    }
+
     /// The typed command invocation rebuilds the words the runtime's grammar parses, with the
     /// literal path first and the arguments in parse order.
     #[test]
@@ -1623,7 +2374,7 @@ mod tests {
             &code,
             [10, 70, -4],
             "minecraft:the_nether",
-            MAX_ENTRY_DEPTH,
+            &DeviceConfig::default(),
         );
         assert!(matches!(entered, Enter::Entered { .. }));
         let left = store.leave(42).expect("the entry was recorded");

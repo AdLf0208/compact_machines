@@ -17,9 +17,13 @@ use std::collections::BTreeMap;
 pub const ALPHABET: &str = "0123456789ABDFGHJKLMNPQRSTVWXYZ";
 
 /// Where the reserved room volume starts: the interior floor's Y and the block
-/// centre of region (0, 0). Rooms are sealed shells here because the pin has
-/// no dimension API (FINDINGS.md §4).
-pub const ROOM_BASE: [i32; 3] = [30_000, 200, 30_000];
+/// centre of region (0, 0). Every room lives in the port's own compact
+/// dimension (`compactmachines:compact_world`), whose shape is the jar's:
+/// min_y 0, height 48. Upstream places a room's shell bottom at y=0 of that
+/// level (`RoomRegistrarData.getNextBoundaries`: `getCenterWithY(region, 0)`
+/// then `AABBAligner.floor(…, 0)`), so the interior floor is y=1: the shell
+/// floor is y=0 and even the tallest (soaryn) shell reaches y=46, inside 48.
+pub const ROOM_BASE: [i32; 3] = [30_000, 1, 30_000];
 
 /// The blocks one room region spans: 64 chunks (`MathUtil.getRegionPositionByIndex`
 /// feeds `ChunkPos(region * 64)`).
@@ -33,6 +37,224 @@ pub const MACHINE_COLOR_COMPONENT: &str = "compactmachines:machine_color";
 
 /// `ShrinkingDeviceConfiguration.ALLOWED_DEPTH_DEFAULT` (the PSD's default).
 pub const MAX_ENTRY_DEPTH: usize = 5;
+
+/// The PSD's options, read from `config/compactmachines.conf` (the jar's
+/// `ShrinkingDeviceConfiguration`: `max_allowed_depth`, `allow_loops`,
+/// `after_use`). The defaults are the jar's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeviceConfig {
+    /// How many rooms deep a player may be (`ALLOWED_DEPTH_DEFAULT` 5, 1..=25).
+    pub max_allowed_depth: usize,
+    /// Whether a room already in the player's entry chain may be entered again.
+    pub allow_loops: bool,
+    /// What the device does after a successful room exit.
+    pub after_use: AfterUse,
+}
+
+/// `ShrinkingDeviceConfiguration.AfterUseAction`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum AfterUse {
+    /// `do_nothing`.
+    #[default]
+    DoNothing,
+    /// `damage`: hurt the device by one. The port's PSD carries no durability, so
+    /// (as `hurtAndBreak` on a non-damageable item upstream) nothing happens.
+    Damage,
+    /// `break`: consume the device.
+    Break,
+}
+
+impl AfterUse {
+    /// The config file's name for the action (`AfterUseAction.getSerializedName`).
+    pub const fn id(self) -> &'static str {
+        match self {
+            AfterUse::DoNothing => "do_nothing",
+            AfterUse::Damage => "damage",
+            AfterUse::Break => "break",
+        }
+    }
+}
+
+impl DeviceConfig {
+    /// `ShrinkingDeviceConfiguration.ALLOWED_DEPTH_MIN`.
+    pub const DEPTH_MIN: usize = 1;
+    /// `ShrinkingDeviceConfiguration.ALLOWED_DEPTH_MAX`.
+    pub const DEPTH_MAX: usize = 25;
+    /// The jar's defaults: `ALLOWED_DEPTH_DEFAULT`, `allow_loops = true`, `do_nothing`.
+    pub const DEFAULTS: DeviceConfig = DeviceConfig {
+        max_allowed_depth: MAX_ENTRY_DEPTH,
+        allow_loops: true,
+        after_use: AfterUse::DoNothing,
+    };
+
+    /// Reads the config file: `key = value` lines, `#` comments, the jar's
+    /// three keys. Every unreadable line is a warning and keeps the default;
+    /// a missing key keeps the default too.
+    pub fn parse(text: &str) -> (DeviceConfig, Vec<String>) {
+        let mut config = DeviceConfig::DEFAULTS;
+        let mut warnings = Vec::new();
+        for (index, raw) in text.lines().enumerate() {
+            let line = raw.split('#').next().unwrap_or("").trim();
+            if line.is_empty() {
+                continue;
+            }
+            let Some((key, value)) = line.split_once('=') else {
+                warnings.push(format!(
+                    "line {}: expected `key = value`, got {line:?}; ignored",
+                    index + 1
+                ));
+                continue;
+            };
+            let (key, value) = (key.trim(), value.trim());
+            match key {
+                "max_allowed_depth" => match value.parse::<i64>() {
+                    Ok(depth) => {
+                        let clamped = depth.clamp(
+                            DeviceConfig::DEPTH_MIN as i64,
+                            DeviceConfig::DEPTH_MAX as i64,
+                        ) as usize;
+                        if clamped as i64 != depth {
+                            warnings.push(format!(
+                                "max_allowed_depth = {depth} is outside {}..={}; using {clamped}",
+                                DeviceConfig::DEPTH_MIN,
+                                DeviceConfig::DEPTH_MAX
+                            ));
+                        }
+                        config.max_allowed_depth = clamped;
+                    }
+                    Err(_) => warnings.push(format!(
+                        "max_allowed_depth = {value:?} is not a number; keeping {}",
+                        config.max_allowed_depth
+                    )),
+                },
+                "allow_loops" => match value {
+                    "true" => config.allow_loops = true,
+                    "false" => config.allow_loops = false,
+                    _ => warnings.push(format!(
+                        "allow_loops = {value:?} is not true or false; keeping {}",
+                        config.allow_loops
+                    )),
+                },
+                "after_use" => match value {
+                    "do_nothing" => config.after_use = AfterUse::DoNothing,
+                    "damage" => config.after_use = AfterUse::Damage,
+                    "break" => config.after_use = AfterUse::Break,
+                    _ => warnings.push(format!(
+                        "after_use = {value:?} is not do_nothing, damage or break; keeping {:?}",
+                        config.after_use
+                    )),
+                },
+                other => warnings.push(format!(
+                    "unknown key {other:?} (the PSD's keys are max_allowed_depth, allow_loops, \
+                     after_use); ignored"
+                )),
+            }
+        }
+        (config, warnings)
+    }
+}
+
+impl Default for DeviceConfig {
+    fn default() -> Self {
+        Self::DEFAULTS
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Out-of-bounds damage (the compact level's void filler)
+// ---------------------------------------------------------------------------
+
+/// `CMGameRules.DAMAGE_OOB_PLAYERS`: the jar's `compactmachines.damage_oob`,
+/// default true. The pin's rule ids are namespaced, so the port registers it as
+/// `compactmachines:damage_oob` (the jar writes the id with a dot).
+pub const DAMAGE_OOB_DEFAULT: bool = true;
+
+/// How long the jar's out-of-bounds effects last (`5 * 20` ticks).
+pub const OOB_EFFECT_TICKS: i32 = 5 * 20;
+
+/// The effects `tryDamagingAdventurousPlayer` gives, in its order, only when
+/// the player has no nausea yet: `MobEffects.CONFUSION` (nausea),
+/// `MOVEMENT_SLOWDOWN` and `BLINDNESS`, named as the 26.3 registry has them.
+pub const OOB_EFFECTS: [&str; 3] = [
+    "minecraft:nausea",
+    "minecraft:slowness",
+    "minecraft:blindness",
+];
+
+/// The damage the jar's out-of-bounds rule deals at `health`
+/// (`VoidAirBlock.tryDamagingAdventurousPlayer`): it hurts for `health - 1`, so
+/// a player is left on half a heart, and it does not hurt at or below that.
+#[must_use]
+pub fn oob_damage(health: f32) -> Option<f32> {
+    (health > 1.0).then_some(health - 1.0)
+}
+
+/// Whether the void filler damages a player this tick: they stand inside it,
+/// the `compactmachines:damage_oob` rule is on, and their game mode is not one
+/// the jar exempts (creative or spectator).
+#[must_use]
+pub fn oob_damages(in_void_air: bool, exempt_game_mode: bool, damage_rule: bool) -> bool {
+    in_void_air && !exempt_game_mode && damage_rule
+}
+
+// ---------------------------------------------------------------------------
+// Out-of-bounds escape (the compact level's void filler)
+// ---------------------------------------------------------------------------
+
+/// The game-mode family the jar's `PlayerUtil.handlePlayerMaybeEscaped` switch
+/// reads: adventure and survival share `allow_survival_oob`; creative and
+/// spectator have a rule each.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OobMode {
+    Survival,
+    Creative,
+    Spectator,
+}
+
+/// The jar's three `allow_*_oob` game rules (`CMGameRules`) with its defaults:
+/// survival/adventure **false**, creative **true**, spectator **true**.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EscapeRules {
+    pub allow_survival: bool,
+    pub allow_creative: bool,
+    pub allow_spectator: bool,
+}
+
+impl EscapeRules {
+    /// `CMGameRules.register`'s defaults.
+    pub const DEFAULTS: EscapeRules = EscapeRules {
+        allow_survival: false,
+        allow_creative: true,
+        allow_spectator: true,
+    };
+
+    /// The rule `handlePlayerMaybeEscaped` reads for `mode`.
+    #[must_use]
+    pub const fn allows(self, mode: OobMode) -> bool {
+        match mode {
+            OobMode::Survival => self.allow_survival,
+            OobMode::Creative => self.allow_creative,
+            OobMode::Spectator => self.allow_spectator,
+        }
+    }
+}
+
+/// Whether a player standing in the filler is teleported out this tick: the
+/// jar moves them when their game mode's rule is off (`if (!allowedOutOfBounds)`).
+#[must_use]
+pub fn oob_escapes(mode: OobMode, rules: EscapeRules) -> bool {
+    !rules.allows(mode)
+}
+
+/// Whether the jar's join handler moves a player. `PlayerEventHandler.onPlayerJoinedServer`
+/// passes a player who joins in the compact level and is outside every room to
+/// `PlayerUtil.handlePlayerMaybeEscaped`, the same helper the filler handler runs, so
+/// the game mode's rule decides exactly as it does there (`if (!allowedOutOfBounds)`).
+/// Inside a room's bounds the jar records the room on the player instead.
+#[must_use]
+pub fn oob_join_escapes(in_a_room: bool, mode: OobMode, rules: EscapeRules) -> bool {
+    !in_a_room && oob_escapes(mode, rules)
+}
 
 // ---------------------------------------------------------------------------
 // Templates
@@ -116,6 +338,17 @@ impl Template {
     pub fn color_hex(self) -> String {
         let [r, g, b] = self.color();
         format!("#{r:02X}{g:02X}{b:02X}")
+    }
+
+    /// The block a template declares for the room's interior floor
+    /// (`RoomTemplate.optionalFloor`): the jar declares one only for `farming`
+    /// (`minecraft:grass_block` with `snowy = false`, its default state); the
+    /// other seven declare none, so their floor stays the shell block.
+    pub const fn floor(self) -> Option<&'static str> {
+        match self {
+            Template::Farming => Some("minecraft:grass_block"),
+            _ => None,
+        }
     }
 }
 
@@ -272,6 +505,18 @@ impl RoomBox {
         ]
     }
 
+    /// Whether a block is part of the room's floor: the layer directly under the
+    /// interior, across the interior's own footprint. A template's declared
+    /// floor block is written there instead of the shell block (upstream writes
+    /// it over the DOWN wall bounds, `BlockSpaceUtil.getWallBounds(inner, DOWN)`).
+    pub fn is_floor(&self, pos: [i32; 3]) -> bool {
+        pos[1] == self.min[1] - 1
+            && pos[0] >= self.min[0]
+            && pos[0] < self.min[0] + self.dims[0] as i32
+            && pos[2] >= self.min[2]
+            && pos[2] < self.min[2] + self.dims[2] as i32
+    }
+
     /// Every block of the one-block shell: the inflated box minus the interior.
     pub fn shell_blocks(&self) -> Vec<[i32; 3]> {
         let mut blocks = Vec::with_capacity(
@@ -339,6 +584,9 @@ pub struct Room {
     pub dim: String,
     /// Where a player leaving this room is put back.
     pub entry: [i32; 3],
+    /// Where a player entering this room is put, once someone moved it with a
+    /// sneaking PSD use; `None` is the interior's centre on the floor.
+    pub spawn: Option<[i32; 3]>,
 }
 
 /// What a machine block at a position is bound to.
@@ -367,8 +615,10 @@ pub enum Enter {
     Entered {
         spawn: [i32; 3],
     },
-    /// The player is already `max_depth` rooms deep.
+    /// The player is already `max_allowed_depth` rooms deep.
     TooDeep,
+    /// The room is already in the player's entry chain and `allow_loops` is off.
+    Loop,
     NoSuchRoom,
 }
 
@@ -423,6 +673,36 @@ impl Store {
         ))
     }
 
+    /// Where a player entering `code` is put: the room's own spawn once someone
+    /// moved it, and the interior's centre on the floor otherwise. A stored
+    /// spawn outside the room (a room moved after it was set) is ignored
+    /// rather than followed into a wall.
+    pub fn room_spawn(&self, code: &str) -> Option<[i32; 3]> {
+        let room = self.rooms.get(code)?;
+        let room_box = self.room_box(code)?;
+        Some(match room.spawn {
+            Some(spawn) if room_box.interior_contains(spawn) => spawn,
+            _ => room_box.spawn(),
+        })
+    }
+
+    /// Moves where players entering `code` are put. Refused for a room the
+    /// store does not know, and for a spot outside its interior: a spawn in
+    /// the shell would arrive inside a solid block.
+    pub fn set_spawn(&mut self, code: &str, pos: [i32; 3]) -> bool {
+        let inside = self
+            .room_box(code)
+            .is_some_and(|room_box| room_box.interior_contains(pos));
+        if !inside {
+            return false;
+        }
+        let Some(room) = self.rooms.get_mut(code) else {
+            return false;
+        };
+        room.spawn = Some(pos);
+        true
+    }
+
     /// Creates a room on the next free site and answers it.
     pub fn create_room(
         &mut self,
@@ -450,6 +730,7 @@ impl Store {
                 owner,
                 dim: dim.to_owned(),
                 entry,
+                spawn: None,
             };
             self.rooms.insert(code.clone(), room);
             return self.rooms.get(&code).expect("the room was just inserted");
@@ -458,7 +739,8 @@ impl Store {
 
     /// Moves a room to the next site nobody else occupies, returning the new
     /// site. The room's code, template, owner and return point are unchanged,
-    /// and the old site is not reserved any more, so the next room may take it.
+    /// its own spawn is cleared (it was a spot inside the old site), and the
+    /// old site is not reserved any more, so the next room may take it.
     pub fn relocate(&mut self, code: &str) -> Option<[i32; 2]> {
         loop {
             let site = region_position(self.next_region);
@@ -469,6 +751,7 @@ impl Store {
             let room = self.rooms.get_mut(code)?;
             room.site = site;
             room.built = false;
+            room.spawn = None;
             return Some(site);
         }
     }
@@ -511,24 +794,37 @@ impl Store {
         self.history.get(&player).map_or(&[], Vec::as_slice)
     }
 
-    /// Queues an entry: refuses a missing room and a history that is too deep.
+    /// How many rooms deep `player` is (their entry history's length).
+    pub fn depth(&self, player: u128) -> usize {
+        self.history.get(&player).map_or(0, Vec::len)
+    }
+
+    /// The room a player is in now: the newest entry of their chain (after a
+    /// leave, the room they returned into). The jar's room attachments name it
+    /// at every entry and exit write.
+    pub fn current_room(&self, player: u128) -> Option<&Room> {
+        let last = self.history.get(&player)?.last()?;
+        self.rooms.get(&last.code)
+    }
+
+    /// Queues an entry: refuses a missing room, a forbidden loop and a history
+    /// that is too deep (the PSD's config).
     pub fn enter(
         &mut self,
         player: u128,
         code: &str,
         entry: [i32; 3],
         dim: &str,
-        max_depth: usize,
+        config: &DeviceConfig,
     ) -> Enter {
-        if !self.rooms.contains_key(code) {
-            return Enter::NoSuchRoom;
-        }
-        let Some(room_box) = self.room_box(code) else {
+        let Some(spawn) = self.room_spawn(code) else {
             return Enter::NoSuchRoom;
         };
-        let spawn = room_box.spawn();
-        let depth = self.history.get(&player).map_or(0, Vec::len);
-        if depth >= max_depth {
+        let history = self.history.get(&player).map_or(&[][..], Vec::as_slice);
+        if !config.allow_loops && history.iter().any(|it| it.code == code) {
+            return Enter::Loop;
+        }
+        if history.len() >= config.max_allowed_depth {
             return Enter::TooDeep;
         }
         self.history.entry(player).or_default().push(History {
@@ -549,6 +845,13 @@ impl Store {
         last
     }
 
+    /// Forgets a player's whole entry chain, as the jar's `PlayerUtil.resetPlayerHistory`
+    /// does when a player travels to a level that is not compact. Answers whether
+    /// anything was forgotten.
+    pub fn reset_history(&mut self, player: u128) -> bool {
+        self.history.remove(&player).is_some()
+    }
+
     /// The store's world file.
     pub fn encode(&self) -> String {
         let mut text = String::from("# compactmachines v1\n");
@@ -567,6 +870,12 @@ impl Store {
                 room.entry[1],
                 room.entry[2],
             ));
+            if let Some(spawn) = room.spawn {
+                text.push_str(&format!(
+                    "spawn {} {} {} {}\n",
+                    room.code, spawn[0], spawn[1], spawn[2]
+                ));
+            }
         }
         for (key, binding) in &self.machines {
             match binding {
@@ -601,6 +910,7 @@ impl Store {
         let mut store = Store::new();
         let mut warnings = Vec::new();
         let mut histories: BTreeMap<u128, Vec<(usize, History)>> = BTreeMap::new();
+        let mut spawns: BTreeMap<String, [i32; 3]> = BTreeMap::new();
         for (number, line) in text.lines().enumerate() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -655,6 +965,7 @@ impl Store {
                         owner,
                         dim: fields[7].to_owned(),
                         entry: [entry_x, entry_y, entry_z],
+                        spawn: None,
                     });
                 }
                 Some("machine") if fields.len() == 7 || fields.len() == 8 => {
@@ -724,11 +1035,32 @@ impl Store {
                         },
                     ));
                 }
-                Some("next") | Some("room") | Some("machine") | Some("hist") => {
+                Some("spawn") if fields.len() == 5 => {
+                    let (Ok(x), Ok(y), Ok(z)) = (
+                        fields[2].parse::<i32>(),
+                        fields[3].parse::<i32>(),
+                        fields[4].parse::<i32>(),
+                    ) else {
+                        warnings.push(warn("room spawn is malformed"));
+                        continue;
+                    };
+                    if !is_room_code(fields[1]) {
+                        warnings.push(warn("room spawn names no room code"));
+                        continue;
+                    }
+                    spawns.insert(fields[1].to_owned(), [x, y, z]);
+                }
+                Some("next") | Some("room") | Some("machine") | Some("hist") | Some("spawn") => {
                     warnings.push(warn("wrong number of fields"));
                 }
                 Some(other) => warnings.push(format!("line {}: unknown {other}", number + 1)),
                 None => {}
+            }
+        }
+        for (code, spawn) in spawns {
+            match store.rooms.get_mut(&code) {
+                Some(room) => room.spawn = Some(spawn),
+                None => warnings.push(format!("a spawn names no room: {code}")),
             }
         }
         for (player, mut entries) in histories {
@@ -740,6 +1072,48 @@ impl Store {
         }
         (store, warnings)
     }
+}
+
+// ---------------------------------------------------------------------------
+// The player's room attachment (the jar's data attachments)
+// ---------------------------------------------------------------------------
+
+/// The jar's `RoomDebugInformation` (`CMDataAttachments.CURRENT_ROOM_DEBUG_INFO`):
+/// the room a player is in and its owner. `CURRENT_ROOM_CODE` keeps the code alone.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RoomDebugInfo {
+    pub code: String,
+    pub owner: u128,
+}
+
+impl RoomDebugInfo {
+    /// What the join handler records for a player standing inside `room`: the
+    /// room's code and its owner, exactly as the registry holds them.
+    pub fn from_room(room: &Room) -> RoomDebugInfo {
+        RoomDebugInfo {
+            code: room.code.clone(),
+            owner: room.owner,
+        }
+    }
+
+    /// Whether this names a room: the jar's default is `("", NIL_UUID)`, so an
+    /// empty code is "nothing attached".
+    pub fn is_set(&self) -> bool {
+        !self.code.is_empty()
+    }
+}
+
+/// The readout of the two attachments together: the code, and the owner only
+/// when the debug info names that same room (`None` when no room is attached).
+/// A code the debug info disagrees with still prints - with its owner unknown,
+/// never another room's owner.
+pub fn attachment_line(code: Option<&str>, debug: Option<&RoomDebugInfo>) -> Option<String> {
+    let code = code.filter(|code| !code.is_empty())?;
+    let owner = match debug {
+        Some(debug) if debug.code == code => hyphenate_uuid(debug.owner),
+        _ => "unknown".to_owned(),
+    };
+    Some(format!("Attachment: room {code}, owner {owner}"))
 }
 
 // ---------------------------------------------------------------------------
@@ -862,6 +1236,22 @@ mod tests {
         assert_eq!(Template::from_id("compactmachines:"), None);
     }
 
+    #[test]
+    fn only_farming_declares_a_floor_block() {
+        // The jar's room_templates: farming.json is the only one with a
+        // "floor" (minecraft:grass_block, snowy false - its default state).
+        assert_eq!(
+            Template::Farming.floor(),
+            Some("minecraft:grass_block"),
+            "farming"
+        );
+        for template in Template::ALL {
+            if template != Template::Farming {
+                assert_eq!(template.floor(), None, "{}", template.id());
+            }
+        }
+    }
+
     // ---- room codes ------------------------------------------------------
 
     #[test]
@@ -965,6 +1355,28 @@ mod tests {
     }
 
     // ---- room geometry ---------------------------------------------------
+
+    #[test]
+    fn the_floor_is_the_layer_under_the_interior_footprint() {
+        let room = RoomBox::new([10, 1, 20], [3, 3, 3]);
+        let floor: Vec<[i32; 3]> = room
+            .shell_blocks()
+            .into_iter()
+            .filter(|pos| room.is_floor(*pos))
+            .collect();
+        assert_eq!(floor.len(), 3 * 3, "{floor:?}");
+        for x in 10..13 {
+            for z in 20..23 {
+                assert!(room.is_floor([x, 0, z]), "{x},0,{z}");
+            }
+        }
+        // The interior layer above, the shell's outer ring at the same height,
+        // and the block below the shell are not the room's floor.
+        assert!(!room.is_floor([10, 1, 20]));
+        assert!(!room.is_floor([9, 0, 20]));
+        assert!(!room.is_floor([10, 0, 19]));
+        assert!(!room.is_floor([10, -1, 20]));
+    }
 
     #[test]
     fn a_7_room_has_386_shell_blocks_and_343_interior_blocks() {
@@ -1107,7 +1519,7 @@ mod tests {
                 "AAAA-BBBB-DDDD",
                 [0, 64, 0],
                 "minecraft:overworld",
-                MAX_ENTRY_DEPTH
+                &DeviceConfig::default()
             ),
             Enter::NoSuchRoom
         );
@@ -1124,7 +1536,7 @@ mod tests {
                 &code,
                 [100, 64, 100],
                 "minecraft:overworld",
-                MAX_ENTRY_DEPTH
+                &DeviceConfig::default()
             ),
             Enter::Entered { spawn: wanted }
         );
@@ -1136,26 +1548,325 @@ mod tests {
         let (mut store, code) = store_with_room(14, Template::Tiny);
         for _ in 0..MAX_ENTRY_DEPTH {
             assert!(matches!(
-                store.enter(7, &code, [0, 64, 0], "minecraft:overworld", MAX_ENTRY_DEPTH),
+                store.enter(
+                    7,
+                    &code,
+                    [0, 64, 0],
+                    "minecraft:overworld",
+                    &DeviceConfig::default()
+                ),
                 Enter::Entered { .. }
             ));
         }
         assert_eq!(
-            store.enter(7, &code, [0, 64, 0], "minecraft:overworld", MAX_ENTRY_DEPTH),
+            store.enter(
+                7,
+                &code,
+                [0, 64, 0],
+                "minecraft:overworld",
+                &DeviceConfig::default()
+            ),
             Enter::TooDeep
         );
         assert_eq!(store.history(7).len(), MAX_ENTRY_DEPTH);
     }
 
     #[test]
+    fn a_dimension_change_out_of_the_compact_level_forgets_the_entry_chain() {
+        let (mut store, code) = store_with_room(19, Template::Tiny);
+        for _ in 0..2 {
+            assert!(matches!(
+                store.enter(
+                    7,
+                    &code,
+                    [0, 64, 0],
+                    "minecraft:overworld",
+                    &DeviceConfig::default()
+                ),
+                Enter::Entered { .. }
+            ));
+        }
+        assert!(matches!(
+            store.enter(
+                8,
+                &code,
+                [0, 64, 0],
+                "minecraft:overworld",
+                &DeviceConfig::default()
+            ),
+            Enter::Entered { .. }
+        ));
+        assert_eq!(store.depth(7), 2);
+        assert!(store.reset_history(7), "the chain to forget");
+        assert_eq!(store.depth(7), 0);
+        assert!(store.history(7).is_empty());
+        assert_eq!(store.depth(8), 1, "another player's chain is not touched");
+        assert!(
+            !store.reset_history(7),
+            "a second reset has nothing to forget"
+        );
+        let text = store.encode();
+        assert!(!text.contains("hist 7 "), "{text}");
+        assert!(text.contains("hist 8 0 "), "{text}");
+    }
+
+    #[test]
+    fn the_configured_depth_limit_is_what_enter_enforces() {
+        let (mut store, code) = store_with_room(17, Template::Tiny);
+        let config = DeviceConfig {
+            max_allowed_depth: 2,
+            ..DeviceConfig::default()
+        };
+        for _ in 0..2 {
+            assert!(matches!(
+                store.enter(7, &code, [0, 64, 0], "minecraft:overworld", &config),
+                Enter::Entered { .. }
+            ));
+        }
+        assert_eq!(
+            store.enter(7, &code, [0, 64, 0], "minecraft:overworld", &config),
+            Enter::TooDeep
+        );
+    }
+
+    #[test]
+    fn a_loop_is_refused_only_when_the_config_forbids_it() {
+        let (mut store, code) = store_with_room(18, Template::Tiny);
+        let strict = DeviceConfig {
+            allow_loops: false,
+            ..DeviceConfig::default()
+        };
+        assert!(matches!(
+            store.enter(7, &code, [0, 64, 0], "minecraft:overworld", &strict),
+            Enter::Entered { .. }
+        ));
+        assert_eq!(
+            store.enter(7, &code, [0, 64, 0], "minecraft:overworld", &strict),
+            Enter::Loop
+        );
+        // The jar's default allows the loop while the depth remains.
+        assert!(matches!(
+            store.enter(
+                7,
+                &code,
+                [0, 64, 0],
+                "minecraft:overworld",
+                &DeviceConfig::default()
+            ),
+            Enter::Entered { .. }
+        ));
+    }
+
+    #[test]
+    fn the_device_config_defaults_are_the_jars() {
+        // `ShrinkingDeviceConfiguration`: ALLOWED_DEPTH_DEFAULT, allow_loops and
+        // AfterUseAction.DO_NOTHING.
+        let jar = DeviceConfig {
+            max_allowed_depth: 5,
+            allow_loops: true,
+            after_use: AfterUse::DoNothing,
+        };
+        assert_eq!(DeviceConfig::default(), jar);
+        assert_eq!(DeviceConfig::DEFAULTS, jar);
+        assert_eq!(DeviceConfig::DEFAULTS.max_allowed_depth, MAX_ENTRY_DEPTH);
+    }
+
+    #[test]
+    fn the_device_config_reads_the_jars_three_keys() {
+        let (config, warnings) = DeviceConfig::parse(
+            "# the PSD\nmax_allowed_depth = 2\nallow_loops = false\nafter_use = damage\n",
+        );
+        assert_eq!(warnings, Vec::<String>::new());
+        assert_eq!(config.max_allowed_depth, 2);
+        assert!(!config.allow_loops);
+        assert_eq!(config.after_use, AfterUse::Damage);
+        assert_eq!(config.after_use.id(), "damage");
+        let (config, warnings) = DeviceConfig::parse("after_use = break");
+        assert_eq!(warnings, Vec::<String>::new());
+        assert_eq!(config.after_use, AfterUse::Break);
+    }
+
+    #[test]
+    fn a_bad_device_config_line_is_a_warning_and_keeps_the_default() {
+        let (config, warnings) = DeviceConfig::parse(
+            "max_allowed_depth = nine\nallow_loops = maybe\nafter_use = explode\nwhat = 1\n",
+        );
+        assert_eq!(config, DeviceConfig::DEFAULTS);
+        assert_eq!(warnings.len(), 4, "{warnings:?}");
+    }
+
+    #[test]
+    fn the_device_depth_is_clamped_to_the_jars_range() {
+        let (config, warnings) = DeviceConfig::parse("max_allowed_depth = 99\n");
+        assert_eq!(config.max_allowed_depth, DeviceConfig::DEPTH_MAX);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        let (config, warnings) = DeviceConfig::parse("max_allowed_depth = 0\n");
+        assert_eq!(config.max_allowed_depth, DeviceConfig::DEPTH_MIN);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+    }
+
+    #[test]
+    fn oob_damage_leaves_half_a_heart_and_stops_there() {
+        // `VoidAirBlock.tryDamagingAdventurousPlayer`: hurt for `health - 1`
+        // while `health > 1`, so 20 -> 19 damage (1 left), and nothing at 1.
+        assert_eq!(oob_damage(20.0), Some(19.0));
+        assert_eq!(oob_damage(2.0), Some(1.0));
+        assert_eq!(oob_damage(1.5), Some(0.5));
+        assert_eq!(oob_damage(1.0), None);
+        assert_eq!(oob_damage(0.5), None);
+        assert_eq!(oob_damage(0.0), None);
+    }
+
+    #[test]
+    fn the_oob_rule_runs_only_in_the_filler_for_damageable_players() {
+        // In the void filler, not exempt, rule on: damage.
+        assert!(oob_damages(true, false, true));
+        // Inside a room's interior the block is air, not the filler.
+        assert!(!oob_damages(false, false, true));
+        // The jar returns early for creative and spectator players.
+        assert!(!oob_damages(true, true, true));
+        // `compactmachines.damage_oob` off: no damage.
+        assert!(!oob_damages(true, false, false));
+    }
+
+    #[test]
+    fn the_oob_escape_follows_the_game_modes_own_rule() {
+        // `CMGameRules.register`'s defaults: survival (and adventure, its
+        // family) escapes, creative and spectator stay.
+        assert!(oob_escapes(OobMode::Survival, EscapeRules::DEFAULTS));
+        assert!(!oob_escapes(OobMode::Creative, EscapeRules::DEFAULTS));
+        assert!(!oob_escapes(OobMode::Spectator, EscapeRules::DEFAULTS));
+        // Each rule turned around alone flips only its own family.
+        let survival_allowed = EscapeRules {
+            allow_survival: true,
+            ..EscapeRules::DEFAULTS
+        };
+        assert!(!oob_escapes(OobMode::Survival, survival_allowed));
+        assert!(!oob_escapes(OobMode::Creative, survival_allowed));
+        let creative_refused = EscapeRules {
+            allow_creative: false,
+            ..EscapeRules::DEFAULTS
+        };
+        assert!(oob_escapes(OobMode::Creative, creative_refused));
+        assert!(oob_escapes(OobMode::Survival, creative_refused));
+        let spectator_refused = EscapeRules {
+            allow_spectator: false,
+            ..EscapeRules::DEFAULTS
+        };
+        assert!(oob_escapes(OobMode::Spectator, spectator_refused));
+        assert!(!oob_escapes(OobMode::Creative, spectator_refused));
+    }
+
+    #[test]
+    fn the_join_escape_runs_only_outside_a_room_and_only_when_the_mode_is_not_allowed() {
+        // `PlayerEventHandler.onPlayerJoinedServer`: a player joining outside
+        // every room goes to `handlePlayerMaybeEscaped`, which escapes the
+        // survival family under the default rules.
+        assert!(oob_join_escapes(
+            false,
+            OobMode::Survival,
+            EscapeRules::DEFAULTS
+        ));
+        // Inside a room's bounds the jar records the room, never escapes.
+        assert!(!oob_join_escapes(
+            true,
+            OobMode::Survival,
+            EscapeRules::DEFAULTS
+        ));
+        // Creative and spectator are allowed out of bounds by default.
+        assert!(!oob_join_escapes(
+            false,
+            OobMode::Creative,
+            EscapeRules::DEFAULTS
+        ));
+        assert!(!oob_join_escapes(
+            false,
+            OobMode::Spectator,
+            EscapeRules::DEFAULTS
+        ));
+        // The rule, not the mode: survival allowed stays; creative refused escapes.
+        let survival_allowed = EscapeRules {
+            allow_survival: true,
+            ..EscapeRules::DEFAULTS
+        };
+        assert!(!oob_join_escapes(
+            false,
+            OobMode::Survival,
+            survival_allowed
+        ));
+        let creative_refused = EscapeRules {
+            allow_creative: false,
+            ..EscapeRules::DEFAULTS
+        };
+        assert!(oob_join_escapes(false, OobMode::Creative, creative_refused));
+        // And a player inside a room is never moved, whatever the rule says.
+        assert!(!oob_join_escapes(true, OobMode::Survival, creative_refused));
+    }
+
+    #[test]
     fn leaving_pops_the_last_entry_and_answers_where_to_go() {
         let (mut store, code) = store_with_room(15, Template::Normal);
-        store.enter(7, &code, [0, 64, 0], "minecraft:overworld", MAX_ENTRY_DEPTH);
+        store.enter(
+            7,
+            &code,
+            [0, 64, 0],
+            "minecraft:overworld",
+            &DeviceConfig::default(),
+        );
         let left = store.leave(7).expect("a history entry");
         assert_eq!(left.code, code);
         assert_eq!(left.pos, [0, 64, 0]);
         assert_eq!(left.dim, "minecraft:overworld");
         assert_eq!(store.leave(7), None);
+    }
+
+    #[test]
+    fn the_attachment_names_the_room_the_entry_chain_is_in() {
+        let (mut store, first) = store_with_room(40, Template::Normal);
+        let mut rng = Rng::new(41);
+        let second = store
+            .create_room(
+                Template::Tiny,
+                42,
+                [100, 64, 100],
+                "minecraft:overworld",
+                &mut rng,
+            )
+            .code
+            .clone();
+        assert_ne!(first, second, "two rooms have two codes");
+        let config = DeviceConfig::default();
+        assert_eq!(
+            store.current_room(7),
+            None,
+            "nothing entered, nothing named"
+        );
+        assert!(matches!(
+            store.enter(7, &first, [0, 64, 0], "minecraft:overworld", &config),
+            Enter::Entered { .. }
+        ));
+        assert_eq!(
+            store.current_room(7).map(|room| room.code.as_str()),
+            Some(first.as_str()),
+            "an entry names the room entered"
+        );
+        assert!(matches!(
+            store.enter(7, &second, [0, 64, 0], "minecraft:overworld", &config),
+            Enter::Entered { .. }
+        ));
+        assert_eq!(
+            store.current_room(7).map(|room| room.code.as_str()),
+            Some(second.as_str()),
+            "a nested entry names the nested room"
+        );
+        assert!(store.leave(7).is_some());
+        assert_eq!(
+            store.current_room(7).map(|room| room.code.as_str()),
+            Some(first.as_str()),
+            "an exit names the room it returned into"
+        );
+        assert!(store.leave(7).is_some());
+        assert_eq!(store.current_room(7), None, "the last exit names nothing");
     }
 
     #[test]
@@ -1180,6 +1891,112 @@ mod tests {
                 .map(|room| room.code.clone()),
             None
         );
+    }
+
+    #[test]
+    fn a_spawn_set_inside_the_room_is_where_the_next_entry_lands() {
+        let (mut store, code) = store_with_room(30, Template::Normal);
+        let centre = store.room_box(&code).unwrap().spawn();
+        assert_eq!(
+            store.enter(
+                7,
+                &code,
+                [0, 64, 0],
+                "minecraft:overworld",
+                &DeviceConfig::default()
+            ),
+            Enter::Entered { spawn: centre }
+        );
+        let spot = [centre[0] + 2, centre[1], centre[2] - 1];
+        assert!(store.set_spawn(&code, spot), "a spot inside the room");
+        assert_eq!(
+            store.enter(
+                7,
+                &code,
+                [0, 64, 0],
+                "minecraft:overworld",
+                &DeviceConfig::default()
+            ),
+            Enter::Entered { spawn: spot }
+        );
+        assert_eq!(store.room_spawn(&code), Some(spot));
+    }
+
+    #[test]
+    fn a_spawn_outside_the_room_is_refused() {
+        let (mut store, code) = store_with_room(31, Template::Normal);
+        let room_box = store.room_box(&code).unwrap();
+        let in_wall = [room_box.min[0] - 1, room_box.min[1], room_box.min[2]];
+        assert!(!room_box.interior_contains(in_wall));
+        assert!(!store.set_spawn(&code, in_wall), "the wall is not interior");
+        assert!(
+            !store.set_spawn(
+                &code,
+                [room_box.min[0], room_box.min[1] + 500, room_box.min[2]]
+            ),
+            "above the room is not interior"
+        );
+        assert!(
+            !store.set_spawn("AAAA-BBBB-DDDD", [0, 0, 0]),
+            "an unknown room takes no spawn"
+        );
+        assert_eq!(store.room(&code).unwrap().spawn, None);
+    }
+
+    #[test]
+    fn the_room_spawn_survives_the_world_file() {
+        let (mut store, code) = store_with_room(32, Template::Normal);
+        let centre = store.room_box(&code).unwrap().spawn();
+        let spot = [centre[0], centre[1] + 2, centre[2] - 2];
+        assert!(store.set_spawn(&code, spot));
+        let text = store.encode();
+        let (back, warnings) = Store::decode(&text);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(back.room(&code).unwrap().spawn, Some(spot));
+        assert_eq!(back.encode(), text);
+    }
+
+    #[test]
+    fn an_old_file_without_a_spawn_lands_at_the_centre() {
+        // The 0.2.3 shape: 11-field room lines and no spawn line.
+        let text = "room AAAA-BBBB-DDDD normal 1 7 0 0 minecraft:overworld 100 64 100\n";
+        let (mut store, warnings) = Store::decode(text);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let centre = store.room_box("AAAA-BBBB-DDDD").unwrap().spawn();
+        assert_eq!(
+            store.enter(
+                7,
+                "AAAA-BBBB-DDDD",
+                [0, 64, 0],
+                "minecraft:overworld",
+                &DeviceConfig::default()
+            ),
+            Enter::Entered { spawn: centre }
+        );
+    }
+
+    #[test]
+    fn a_spawn_naming_no_room_is_reported() {
+        let text = "spawn AAAA-BBBB-DDDD 1 2 3\nspawn AAAA-BBBB-DDDD 1 2\n";
+        let (_store, warnings) = Store::decode(text);
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(
+            warnings.iter().any(|w| w.contains("no room")),
+            "{warnings:?}"
+        );
+        assert!(
+            warnings.iter().any(|w| w.contains("wrong number")),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn relocating_a_room_clears_its_own_spawn() {
+        let (mut store, code) = store_with_room(33, Template::Normal);
+        let centre = store.room_box(&code).unwrap().spawn();
+        assert!(store.set_spawn(&code, [centre[0] + 2, centre[1], centre[2]]));
+        store.relocate(&code).expect("a new site");
+        assert_eq!(store.room(&code).unwrap().spawn, None);
     }
 
     #[test]
@@ -1243,14 +2060,14 @@ mod tests {
             &normal,
             [100, 64, 100],
             "minecraft:overworld",
-            MAX_ENTRY_DEPTH,
+            &DeviceConfig::default(),
         );
         store.enter(
             8,
             &tiny,
             [200, 64, 200],
             "minecraft:the_nether",
-            MAX_ENTRY_DEPTH,
+            &DeviceConfig::default(),
         );
         store.set_built(&tiny, true);
 
@@ -1374,6 +2191,55 @@ nonsense line
         assert_eq!(
             hyphenate_uuid(0x1234_5678_9abc_def0_1122_3344_5566_7788),
             "12345678-9abc-def0-1122-334455667788"
+        );
+    }
+
+    #[test]
+    fn the_join_attachment_names_the_feet_room() {
+        let room = Room {
+            code: "ABCD-EFGH-JKLM".to_owned(),
+            template: Template::Normal,
+            site: [0, 0],
+            built: true,
+            owner: 0x1234_5678_9abc_def0_1122_3344_5566_7788,
+            dim: "compactmachines:compact_world".to_owned(),
+            entry: [0, 100, 0],
+            spawn: None,
+        };
+        let info = RoomDebugInfo::from_room(&room);
+        assert_eq!(info.code, "ABCD-EFGH-JKLM");
+        assert_eq!(info.owner, 0x1234_5678_9abc_def0_1122_3344_5566_7788);
+        assert!(info.is_set());
+        assert!(
+            !RoomDebugInfo::default().is_set(),
+            "the jar's default is unset"
+        );
+    }
+
+    #[test]
+    fn the_attachment_line_prints_an_owner_only_for_the_room_it_names() {
+        let info = RoomDebugInfo {
+            code: "ABCD-EFGH-JKLM".to_owned(),
+            owner: 1,
+        };
+        assert_eq!(attachment_line(None, Some(&info)), None);
+        assert_eq!(attachment_line(Some(""), Some(&info)), None);
+        assert_eq!(
+            attachment_line(Some("ABCD-EFGH-JKLM"), Some(&info)).as_deref(),
+            Some("Attachment: room ABCD-EFGH-JKLM, owner 00000000-0000-0000-0000-000000000001")
+        );
+        assert_eq!(
+            attachment_line(Some("ABCD-EFGH-JKLM"), None).as_deref(),
+            Some("Attachment: room ABCD-EFGH-JKLM, owner unknown")
+        );
+        let other = RoomDebugInfo {
+            code: "ZZZZ-YYYY-XXXX".to_owned(),
+            owner: 2,
+        };
+        assert_eq!(
+            attachment_line(Some("ABCD-EFGH-JKLM"), Some(&other)).as_deref(),
+            Some("Attachment: room ABCD-EFGH-JKLM, owner unknown"),
+            "another room's owner is never printed"
         );
     }
 

@@ -111,6 +111,53 @@ impl Hooks for Mod {
         support::server_tick(host, event);
     }
 
+    /// A player ticked: inside the compact level's void filler the jar's out-of-bounds
+    /// handler runs (effects and damage gated by the `compactmachines:damage_oob` rule,
+    /// then the escape to the respawn point gated by the `allow_*_oob` rules).
+    fn player_tick_post(
+        &self,
+        host: mod_api::HostSide<'_>,
+        event: &mut mod_api::PlayerTickPostEvent,
+    ) {
+        let mod_api::HostSide::Server(host) = host else {
+            return;
+        };
+        support::player_tick(host, event);
+    }
+
+    /// A player joined: in the compact level outside every room, the jar's
+    /// `allow_*_oob` escape rules run (the join-time half of the out-of-bounds handler).
+    fn player_logged_in(
+        &self,
+        host: &mut dyn ServerHost,
+        event: &mut mod_api::PlayerLoggedInEvent<'_>,
+    ) {
+        support::player_logged_in(host, event);
+    }
+
+    /// A player changed dimension: a move to a level that is not compact clears
+    /// their room history (the jar's `PlayerUtil.resetPlayerHistory`).
+    fn player_changed_dimension(
+        &self,
+        host: &mut dyn ServerHost,
+        event: &mut mod_api::PlayerChangedDimensionEvent<'_>,
+    ) {
+        support::player_changed_dimension(host, event);
+    }
+
+    /// After a level's own tick: the compact level writes the room shells there (a block
+    /// write reaches only the level in place).
+    fn level_tick_post(
+        &self,
+        host: mod_api::HostSide<'_>,
+        event: &mut mod_api::LevelTickPostEvent,
+    ) {
+        let mod_api::HostSide::Server(host) = host else {
+            return;
+        };
+        support::level_tick_post(host, event.level);
+    }
+
     /// A level loaded this package's saved chunk tickets: an entry never survives a restart, so
     /// every one of them is stale and is dropped.
     fn validate_tickets(&self, host: &mut dyn ServerHost, event: &mut ValidateTicketsEvent<'_>) {
