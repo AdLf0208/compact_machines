@@ -1,0 +1,48 @@
+{
+  "parent": "minecraft:block/block",
+  "elements": [
+    {
+      "faces": {
+        "down": {
+          "cullface": "down",
+          "texture": "#border"
+        },
+        "east": {
+          "cullface": "east",
+          "texture": "#border"
+        },
+        "north": {
+          "cullface": "north",
+          "texture": "#border"
+        },
+        "south": {
+          "cullface": "south",
+          "texture": "#border"
+        },
+        "up": {
+          "cullface": "up",
+          "texture": "#border"
+        },
+        "west": {
+          "cullface": "west",
+          "texture": "#border"
+        }
+      },
+      "from": [
+        0,
+        0,
+        0
+      ],
+      "to": [
+        16,
+        16,
+        16
+      ]
+    }
+  ],
+  "render_type": "minecraft:cutout",
+  "textures": {
+    "border": "compactmachines:block/machine/border",
+    "particle": "compactmachines:block/machine/tint"
+  }
+}

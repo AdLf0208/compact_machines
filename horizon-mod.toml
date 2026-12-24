@@ -14,14 +14,59 @@
 # Local-only until the maintainer approves publishing (ARCHITECTURE.md §8).
 id = "compactmachines"
 name = "Compact Machines"
-version = "0.2.2"
+version = "0.2.33"
 description = """A port of Compact Machines for Horizon: a machine block that owns a compact room you
 can enter and leave with the Personal Shrinking Device. A placed machine takes its room template
 (the jar's eight sizes, 3x3x3 up to 45x45x45) or the room code it was broken from; the device
 creates the room, moves you to its spawn inside a one-block shell, and brings you back to the
 machine. Rooms have a 12-character code, an owner and a site on the jar's 1024-block grid, and are
-persisted in `<world>/compactmachines/rooms.dat`. The compact dimension itself, the preview and
-upgrade screens, the keybinds, the PSD's own cooldown UI and the integrations are not ported."""
+persisted in `<world>/compactmachines/rooms.dat`. Rooms live in the port's own registered dimension
+`compactmachines:compact_world` (the jar's 48-tall flat level of its machine_void_air, with its machine
+biome). A template's declared floor block is carried into its room (the jar declares one only for
+`farming`: `minecraft:grass_block`). The machine blocks keep the jar's piston push reaction
+(`PushReaction.IGNORE`), so a piston cannot push them; the jar's note-block instrument is still
+not declarable in the content schema and remains a gap. Inside the compact level's void filler the jar's out-of-bounds
+handler runs: damage to half a heart while `damage_oob` is on, then an escape to the player's
+respawn point (or the Overworld spawn) unless the game mode's `allow_*_oob` rule allows them to
+stay; a player who joins in the compact level outside every room is escaped by the same rules, and
+one who joins inside a room carries its code and owner as the jar's player attachment
+(`/compactmachines info` prints it), and the same attachment follows every room entry and exit
+(it names the room you are in, and the last exit clears it), and a level join too (a /tp into a
+room names it); a move out of the compact level
+clears the player's entry chain, as the jar's dimension-change handler does. A non-player entity
+that joins the compact level outside every room is kept out at the join, as the jar's handler
+cancels it, and a mob whose spawn is finalized there outside every room is cancelled before it
+exists, as the jar's checkSpawn does. A successful room exit runs the PSD's own after-use action
+when the `damage_psd_on_exit` rule is on (default false): `after_use = break` consumes the held
+device (creative players are exempt); `damage` has nothing to wear, as the device declares no
+durability. The PSD's 25-tick cooldown after each shift is the game's own item cooldown
+(`ItemCooldowns`, drawn by the client and printed by `/compactmachines info`). The jar's room
+commands are carried: `/compactmachines eject [player]` clears the entry chain and sends the
+player to their respawn point (or the Overworld spawn), `rebind <pos> <room>` points a placed
+machine at another room and `unbind <pos>` turns it back into an unbound one. The preview and
+upgrade screens, the keybinds and the integrations are not ported. The jar's last two command
+words are carried as their reachable surface: `upgrades add|remove <upgrade>` refuses every id
+(this port registers no room upgrade type) and `enable_basic_templates` answers that the eight
+templates are already built in. The jar's `rooms` subcommands are carried too: `rooms summary`
+counts the registered rooms, and `rooms find chunk|connected_to|player` names the room over a
+chunk, the room a bound machine opens and the room a player's chunk is in, with the jar's
+refusals. The jar's player-target forms of `give` and `teleport` are carried as well:
+`give <player> new|existing …` and `teleport <player> <room>` act on the selected online
+player. A machine's own block entity carries its binding too (the jar's `room_code` or
+`template_id`): the registry file stays the authority, and the block is read when the file
+names nothing for that machine, so a machine whose line was lost still opens its room. Its
+drop carries the same binding and colour (the pin's `block_drops`, which holds the block entity data
+through the break): a broken machine's item takes the room code, or the template of an
+unbound one, from the world file, or from the block entity when the file lost it, and the
+machine's colour from the block entity (the jar's `machine_color`, white when none is saved);
+the unbound `new_machine`'s drop takes its template and colour the same way. A dye used on a
+machine sets its colour, as the jar's `tryDyingMachine` does: the dye's firework colour is written
+to the block entity and one dye is consumed outside creative. The machine's model is tinted by that
+colour, as the jar's `BlockColor` tints it: the tinted layers are drawn from the block entity with
+its saved colour (the pin's block tint source cannot read a block entity), so a dyed machine shows
+the dye's colour and an undyed one its template's. The machine item's model is tinted too, as the
+jar's `ItemColor` tints it: its registered tint source reads the stack's `machine_color` component,
+so a dyed machine item shows its colour in the inventory. Both machine blocks declare the jar's `cow_bell` note-block instrument (`NoteBlockInstrument.COW_BELL`), so a note block standing on a machine plays the cow bell."""
 authors = ["Davenonymous", "RobotGryphon", "AdLf0208"]
 # The content API: exact and checked. This package ships carried content beside its code, so the
 # capability is a real claim; it is also the one value the manifest schema has.
@@ -32,6 +77,6 @@ side = "both"
 capabilities = ["registries"]
 
 [native]
-game = "26.3"
-horizon = "0a875da91dbb0fdcb7ba8c42c11341aa229af51a"
-mixins = "e59da9094f0c2fdda6c627fe9eff22dec6a906f0"
+game = "26.4.1"
+horizon = "ee172b7b26ebc080a62d0914363e5e3c4de68c84"
+mixins = "4b21053b491513f3991272cca1898e39889de06c"

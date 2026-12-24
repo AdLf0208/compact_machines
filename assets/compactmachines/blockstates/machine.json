@@ -1,7 +1,7 @@
 {
   "variants": {
     "": {
-      "model": "compactmachines:block/machine/machine"
+      "model": "compactmachines:block/machine/block"
     }
   }
 }

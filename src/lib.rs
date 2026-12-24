@@ -27,7 +27,7 @@
 //! | `use_item` (13) | `ItemPart::use_item` on `support::ShrinkingDevice` |
 //! | `right_click_block` (21) | [`Mod::right_click_block`] |
 //! | `destroy_block` (14) | [`Mod::break_block`] |
-//! | `loot_drops` (75) | [`Mod::loot_drops`] |
+//! | `loot_drops` (75) | [`Mod::block_drops`] (the pin's `block_drops`, v2: it carries the block entity) |
 //! | `world_lifecycle` (v1) | [`Mod::world_lifecycle`] (close only: the registry loads lazily) |
 //! | `server_tick` (4) | [`Mod::server_tick`] |
 //! | `validate_tickets` (new) | [`Mod::validate_tickets`]: drop chunk tickets a crashed entry left |
@@ -63,7 +63,27 @@ impl Hooks for Mod {
         support::declare_components(event.types);
     }
 
-    /// `/compactmachines rooms|info|give new|give existing|teleport`.
+    /// The tint sources the machine items' model may name (the jar's `MachineColors.ITEM`):
+    /// registered once at start, before resources load.
+    fn register_item_tint_sources(
+        &self,
+        _context: &RegistrationContext,
+        event: &mut mod_api::RegisterItemTintSourcesEvent<'_>,
+    ) {
+        support::declare_item_tint_sources(event.sources);
+    }
+
+    /// A machine item's tint: its `machine_color` component, opaque (the jar's
+    /// `MachineColors.ITEM` colours the model's tint index 0).
+    fn item_tint_source(
+        &self,
+        _host: &dyn mod_api::ClientHost,
+        event: &mut mod_api::ItemTintSourceEvent<'_>,
+    ) {
+        support::item_tint(event);
+    }
+
+    /// `/compactmachines rooms [summary|find …]|info|give new|give existing|teleport`.
     fn register_commands(&self, _host: &mut dyn ServerHost, event: &mut RegisterCommandsEvent<'_>) {
         support::declare_commands(event.commands);
     }
@@ -95,9 +115,15 @@ impl Hooks for Mod {
         support::break_block(host, event)
     }
 
-    /// The broken machine's item drop carries its room (or its template).
-    fn loot_drops(&self, host: &mut dyn ServerHost, event: &mut mod_api::LootDropsEvent<'_>) {
-        support::loot_drops(host, event);
+    /// The broken machine's item drop carries its room (or its template): the
+    /// world file's binding, or the block entity's saved copy when the file lost it.
+    fn block_drops(
+        &self,
+        level: &dyn mod_api::LevelHost,
+        event: &mut mod_api::BlockDropsEvent<'_>,
+    ) -> Flow {
+        support::block_drops(level, event);
+        Flow::Continue
     }
 
     /// The world opened or closed: load lazily, flush and forget on a close.
@@ -109,6 +135,87 @@ impl Hooks for Mod {
     /// the debounced registry write.
     fn server_tick(&self, host: &mut dyn ServerHost, event: &mut ServerTickEvent<'_>) {
         support::server_tick(host, event);
+    }
+
+    /// A player ticked: inside the compact level's void filler the jar's out-of-bounds
+    /// handler runs (effects and damage gated by the `compactmachines:damage_oob` rule,
+    /// then the escape to the respawn point gated by the `allow_*_oob` rules).
+    fn player_tick_post(
+        &self,
+        host: mod_api::HostSide<'_>,
+        event: &mut mod_api::PlayerTickPostEvent,
+    ) {
+        let mod_api::HostSide::Server(host) = host else {
+            return;
+        };
+        support::player_tick(host, event);
+    }
+
+    /// A player joined: in the compact level outside every room, the jar's
+    /// `allow_*_oob` escape rules run (the join-time half of the out-of-bounds handler).
+    fn player_logged_in(
+        &self,
+        host: &mut dyn ServerHost,
+        event: &mut mod_api::PlayerLoggedInEvent<'_>,
+    ) {
+        support::player_logged_in(host, event);
+    }
+
+    /// A player changed dimension: a move to a level that is not compact clears
+    /// their room history (the jar's `PlayerUtil.resetPlayerHistory`), and an
+    /// arrival in the compact level records the room there on them (the jar's
+    /// `RoomEventHandler.entityJoined`).
+    fn player_changed_dimension(
+        &self,
+        host: &mut dyn ServerHost,
+        event: &mut mod_api::PlayerChangedDimensionEvent<'_>,
+    ) {
+        support::player_changed_dimension(host, event);
+    }
+
+    /// A command teleported a player: an arrival in the compact level records
+    /// the room there on them (`RoomEventHandler.entityJoined`).
+    fn player_teleported(
+        &self,
+        host: &mut dyn ServerHost,
+        event: &mut mod_api::PlayerTeleportedEvent<'_>,
+    ) {
+        support::player_teleported(host, event);
+    }
+
+    /// An entity joined a level: in the compact level a non-player joining
+    /// outside every room is kept out (the jar cancels it); a player is never
+    /// vetoed here (the attachment half is in the player hooks).
+    fn entity_join_level(
+        &self,
+        host: &mut dyn ServerHost,
+        event: &mut mod_api::EntityJoinLevelEvent<'_>,
+    ) -> Flow {
+        support::entity_join_level(host, event)
+    }
+
+    /// A mob is about to be finalized: in the compact level one spawning
+    /// outside every room has its spawn cancelled (the jar's
+    /// `RoomEventHandler.checkSpawn`), while one inside a room spawns.
+    fn finalize_spawn(
+        &self,
+        host: &dyn mod_api::Host,
+        event: &mut mod_api::FinalizeSpawnEvent<'_>,
+    ) -> Flow {
+        support::finalize_spawn(host, event)
+    }
+
+    /// After a level's own tick: the compact level writes the room shells there (a block
+    /// write reaches only the level in place).
+    fn level_tick_post(
+        &self,
+        host: mod_api::HostSide<'_>,
+        event: &mut mod_api::LevelTickPostEvent,
+    ) {
+        let mod_api::HostSide::Server(host) = host else {
+            return;
+        };
+        support::level_tick_post(host, event.level);
     }
 
     /// A level loaded this package's saved chunk tickets: an entry never survives a restart, so

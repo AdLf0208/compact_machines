@@ -1,11 +1,11 @@
 [package]
 # Port of Compact Machines 7.0.81 (CompactMods/CompactMachines, MIT). Minecraft Java
-# 1.21.1 NeoForge; the port targets Horizon 26.3 at the pin in horizon-mod.toml.
+# 1.21.1 NeoForge; the port targets Horizon 26.4.1 at the pin in horizon-mod.toml.
 # Clean-room Rust rewrite from the mod's behaviour (FINDINGS.md).
 #
 # Cargo's name and version are not the mod's identity: horizon-mod.toml is.
 name = "compactmachines"
-version = "0.2.2"
+version = "0.2.33"
 edition = "2024"
 license = "MIT"
 description = "Compact Machines for Horizon: a machine that owns a room you can enter and leave"

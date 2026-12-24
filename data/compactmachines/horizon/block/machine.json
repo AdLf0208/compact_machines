@@ -5,7 +5,9 @@
     "explosion_resistance": 20.0,
     "requires_tool": true,
     "map_color": 8,
-    "sounds": "minecraft:iron_block"
+    "sounds": "minecraft:iron_block",
+    "push_reaction": "IGNORE_ENTITY",
+    "instrument": "COW_BELL"
   },
   "item": true
 }
