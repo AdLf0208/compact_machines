@@ -43,3 +43,8 @@ carries it as the jar's player attachment (its code and owner; `/compactmachines
 A non-player entity that joins the compact level outside every room is kept out, and a mob whose
 spawn is finalized there outside every room is cancelled before it exists (the jar's
 `RoomEventHandler.checkSpawn`), while one spawning inside a room spawns.
+
+A machine item's vanilla `minecraft:custom_name` text component (since 0.2.34) is saved on the
+placed block entity as its `"CustomName"` NBT (the jar's implicit components), kept through a
+room click, rebind or dye, and copied back onto the machine's drop as `minecraft:custom_name`;
+a machine with no saved name drops no custom name.

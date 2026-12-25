@@ -37,14 +37,14 @@ use mod_api::{
 };
 
 use crate::runtime::{
-    Binding, Command as RoomCommand, DAMAGE_OOB_DEFAULT, DEFAULT_MACHINE_COLOR, DeviceConfig,
-    Enter, EscapeRules, MACHINE_COLOR_COMPONENT, MACHINE_COLOR_KEY, MACHINE_OWNER_KEY,
-    MACHINE_ROOM_CODE_KEY, MACHINE_TEMPLATE_KEY, OOB_EFFECT_TICKS, OOB_EFFECTS, OobMode,
-    PSD_COOLDOWN_TICKS, ROOM_CODE_COMPONENT, ROOM_TEMPLATE_COMPONENT, Rng, RoomBox, RoomDebugInfo,
-    Store, Template, attachment_line, binding_color, binding_from_saved, cooldown_line,
-    device_on_cooldown, drop_binding, drop_components, dye_color, hyphenate_uuid, item_tint_argb,
-    machine_color, oob_damage, oob_damages, oob_escapes, oob_join_escapes, tint_rgb,
-    unbound_drop_components,
+    Binding, CUSTOM_NAME_COMPONENT, CUSTOM_NAME_KEY, Command as RoomCommand, DAMAGE_OOB_DEFAULT,
+    DEFAULT_MACHINE_COLOR, DeviceConfig, Enter, EscapeRules, MACHINE_COLOR_COMPONENT,
+    MACHINE_COLOR_KEY, MACHINE_OWNER_KEY, MACHINE_ROOM_CODE_KEY, MACHINE_TEMPLATE_KEY,
+    OOB_EFFECT_TICKS, OOB_EFFECTS, OobMode, PSD_COOLDOWN_TICKS, ROOM_CODE_COMPONENT,
+    ROOM_TEMPLATE_COMPONENT, Rng, RoomBox, RoomDebugInfo, Store, Template, attachment_line,
+    binding_color, binding_from_saved, cooldown_line, device_on_cooldown, drop_binding,
+    drop_components, dye_color, hyphenate_uuid, item_tint_argb, machine_color, oob_damage,
+    oob_damages, oob_escapes, oob_join_escapes, tint_rgb, unbound_drop_components,
 };
 
 /// The machine block (a machine bound to a room).
@@ -253,7 +253,7 @@ fn shell_flags() -> BlockUpdateFlags {
 }
 
 // ---------------------------------------------------------------------------
-// The three item components a machine carries (`CMDataComponents`)
+// The three item components a machine carries, plus its vanilla custom name
 // ---------------------------------------------------------------------------
 
 /// The item components a machine item carries: the template a `new_machine` opens, the room a
@@ -283,6 +283,31 @@ impl Component for ValueTag {
         value
     }
 }
+
+/// The vanilla `minecraft:custom_name` text component (`DataComponents.CUSTOM_NAME`): a plain
+/// literal is an NBT string, a styled name a compound (`ComponentSerialization`'s NBT form).
+/// The jar reads it off a placed machine item, saves it as the block entity's `"CustomName"`,
+/// and copies it back onto the drop (`UnboundCompactMachineEntity.java:38,51,68,75,89`,
+/// `BoundCompactMachineBlock.java:52`, `UnboundCompactMachineBlock.java:54`).
+struct CustomNameTag;
+
+impl Component for CustomNameTag {
+    type Value = Tag;
+
+    fn id(&self) -> &str {
+        CUSTOM_NAME_COMPONENT
+    }
+
+    fn decode(&self, value: &Tag) -> Option<Tag> {
+        Some(value.clone())
+    }
+
+    fn encode(&self, value: Tag) -> Tag {
+        value
+    }
+}
+
+const CUSTOM_NAME: CustomNameTag = CustomNameTag;
 
 /// The device's declaration, before content loads: the three component ids the machine items use.
 pub fn declare_components(types: &mut Vec<String>) {
@@ -671,6 +696,12 @@ fn color_of_data(data: &Compound) -> Option<String> {
     }
 }
 
+/// A machine block entity's saved custom name: the same text component the jar writes under
+/// `"CustomName"` (`ComponentSerialization.CODEC`).
+fn custom_name_of_data(data: &Compound) -> Option<&Tag> {
+    tag_of(data, CUSTOM_NAME_KEY)
+}
+
 /// The machine block entity's saved binding, read through the pin's block-entity
 /// handle: the jar's own fields, decoded by [`binding_of_data`]. A block entity
 /// the level cannot find there, or one with no saved data, is none.
@@ -679,8 +710,9 @@ fn saved_machine(host: &dyn Host, level: LevelRef, pos: [i32; 3]) -> Option<Bind
 }
 
 /// A binding as the machine block entity saves it, with the colour the machine shows
-/// beside it (the jar's `machine_color` attachment, saved with the block).
-fn machine_data(binding: &Binding, color: &str) -> Compound {
+/// beside it (the jar's `machine_color` attachment, saved with the block) and the
+/// optional `"CustomName"` text component.
+fn machine_data(binding: &Binding, color: &str, custom_name: Option<&Tag>) -> Compound {
     let mut data = Compound::new();
     data.insert(MACHINE_COLOR_KEY.into(), Tag::String(color.into()));
     match binding {
@@ -697,24 +729,33 @@ fn machine_data(binding: &Binding, color: &str) -> Compound {
             data.insert(MACHINE_OWNER_KEY.into(), Tag::String(owner.as_str().into()));
         }
     }
+    if let Some(name) = custom_name {
+        data.insert(CUSTOM_NAME_KEY.into(), name.clone());
+    }
     data
 }
 
-/// Write the machine block entity's saved binding and colour. `replace_data` keeps its
-/// identity and position and clears whatever is not written (a merge could not
+/// Write the machine block entity's saved binding, colour and custom name. `replace_data`
+/// keeps its identity and position and clears whatever is not written (a merge could not
 /// remove the other kind's key); `None` clears it, as the jar's unbind turns the
-/// block into the unbound one.
+/// block into the unbound one. A name already saved on the block is preserved unless
+/// placement gives a new one from the item, so a room click or rebind never drops it.
 fn remember_machine(
     host: &mut dyn ServerHost,
     level: LevelRef,
     pos: [i32; 3],
     binding: Option<&Binding>,
     color: &str,
+    custom_name: Option<&Tag>,
 ) {
     let Some(entity) = host.block_entity(level, pos) else {
         return;
     };
-    let data = binding.map_or_else(Compound::new, |binding| machine_data(binding, color));
+    let preserved = entity
+        .data(host)
+        .and_then(|data| custom_name_of_data(&data).cloned());
+    let name = custom_name.or(preserved.as_ref());
+    let data = binding.map_or_else(Compound::new, |binding| machine_data(binding, color, name));
     let _ = entity.replace_data(host, data);
 }
 
@@ -1301,6 +1342,9 @@ impl BlockEntityPart for MachinePart {
         if let Some(color) = color_of_data(&event.entity.nbt) {
             tag.insert(MACHINE_COLOR_KEY.into(), Tag::String(color.as_str().into()));
         }
+        if let Some(name) = custom_name_of_data(&event.entity.nbt) {
+            tag.insert(CUSTOM_NAME_KEY.into(), name.clone());
+        }
         Some(tag)
     }
 
@@ -1392,8 +1436,16 @@ fn place_machine(host: &mut dyn ServerHost, event: &mut OnBlockPlacedByEvent<'_>
     // Its colour is the item's (the jar's setPlacedBy), so a machine placed from a coloured
     // stack shows that colour; an item carrying none is the jar's white.
     let color = machine_color(stack_component(event.stack, &MACHINE_COLOR).as_deref());
+    let custom_name = event.stack.get(&CUSTOM_NAME);
     if let Some(level) = host.level(&dimension) {
-        remember_machine(host, level, event.pos, Some(&binding), &color);
+        remember_machine(
+            host,
+            level,
+            event.pos,
+            Some(&binding),
+            &color,
+            custom_name.as_ref(),
+        );
     }
 }
 
@@ -1689,7 +1741,7 @@ fn machine_click(host: &mut dyn ServerHost, click: &BlockClick<'_>) -> Option<In
     // colour is the room's template colour (the jar's setConnectedRoom).
     let binding = Binding::Bound { code: code.clone() };
     let color = machine_colour(&binding);
-    remember_machine(host, level, click.pos, Some(&binding), &color);
+    remember_machine(host, level, click.pos, Some(&binding), &color, None);
     // The click is in the block's level; the player's own level is what their return point
     // means (reach keeps them in the same level here, but the player is the authority).
     let origin_dim = player
@@ -1843,7 +1895,9 @@ pub fn break_block(host: &mut dyn ServerHost, event: &mut BreakBlockEvent<'_>) -
 /// The bound item takes its binding component and colour; the unbound `new_machine`
 /// item takes its template and colour, white when the block saved none (the jar's
 /// attachment default), so a machine with no data still drops the colour the jar's
-/// loot copies.
+/// loot copies. Both drops copy the block entity's `"CustomName"` into vanilla's
+/// `minecraft:custom_name` component (`BoundCompactMachineBlock.java:52`,
+/// `UnboundCompactMachineEntity.collectImplicitComponents`).
 pub fn block_drops(level: &dyn LevelHost, event: &mut BlockDropsEvent<'_>) {
     if !is_machine_state(event.state) {
         return;
@@ -1871,18 +1925,27 @@ pub fn block_drops(level: &dyn LevelHost, event: &mut BlockDropsEvent<'_>) {
         .and_then(|entity| level.block_entity_data(entity));
     let saved = data.as_ref().and_then(binding_of_data);
     let saved_color = data.as_ref().and_then(color_of_data);
+    let saved_name = data.as_ref().and_then(custom_name_of_data);
     let binding = drop_binding(file, saved);
     let machine = MACHINE_ITEM_KEY.get().copied();
     let new_machine = NEW_MACHINE_ITEM_KEY.get().copied();
     for drop in event.drops.iter_mut() {
         let item = drop.stack.item();
+        if Some(item) != machine && Some(item) != new_machine {
+            continue;
+        }
+        // The jar copies the block entity's text component onto the drop (its
+        // `CUSTOM_NAME` component); an unnamed machine has none to copy.
+        if let Some(name) = saved_name {
+            let _ = drop.stack.set(&CUSTOM_NAME, name.clone());
+        }
         if Some(item) == machine {
             // The bound item: its room code or template, when there is one.
             let Some(binding) = &binding else { continue };
             for &(component, ref value) in &drop_components(binding, saved_color.as_deref()) {
                 let _ = write_component(&mut drop.stack, &ValueTag(component), value);
             }
-        } else if Some(item) == new_machine {
+        } else {
             // The unbound item: the template, and the colour even when the block
             // saved nothing (the jar's attachment has a white default).
             let components = unbound_drop_components(binding.as_ref(), saved_color.as_deref());
@@ -2801,6 +2864,7 @@ pub fn run_command(host: &mut dyn ServerHost, event: &mut RunModCommandEvent<'_>
                     pos,
                     Some(&Binding::Bound { code: code.clone() }),
                     &template.color_hex(),
+                    None,
                 );
             }
             let [x, y, z] = pos;
@@ -2827,7 +2891,7 @@ pub fn run_command(host: &mut dyn ServerHost, event: &mut RunModCommandEvent<'_>
             // cleared first: the block is replaced next, and a leftover code would
             // re-open the room from the block.
             if let Some(level) = host.level(&dimension) {
-                remember_machine(host, level, pos, None, DEFAULT_MACHINE_COLOR);
+                remember_machine(host, level, pos, None, DEFAULT_MACHINE_COLOR, None);
                 if let Some(new_machine) = NEW_MACHINE_KEY.get().copied()
                     && let Some(state) = host.block_state_default(new_machine)
                 {
@@ -3090,6 +3154,29 @@ mod tests {
             assert_eq!(component.decode(&text), Some(text));
             assert_eq!(component.decode(&Tag::Int(7)), None);
         }
+    }
+
+    /// The jar's `"CustomName"` NBT round-trips a machine's text component through its block
+    /// entity: a plain literal is an NBT string, a styled name a compound.
+    #[test]
+    fn a_machines_custom_name_round_trips_through_its_block_entity() {
+        let binding = Binding::Pending {
+            template: Template::Tiny,
+            owner: 7,
+        };
+        assert_eq!(CUSTOM_NAME.id(), "minecraft:custom_name");
+        for name in [
+            Tag::String("Bedroom Vault Machine".into()),
+            Tag::Compound(Compound::new()),
+        ] {
+            let data = machine_data(&binding, "#C95B13", Some(&name));
+            assert_eq!(custom_name_of_data(&data), Some(&name));
+            assert_eq!(CUSTOM_NAME.decode(&name), Some(name));
+        }
+        assert_eq!(
+            custom_name_of_data(&machine_data(&binding, "#C95B13", None)),
+            None
+        );
     }
 
     /// Trap 17 of the migration: the usages are user-visible (the README and the e2e

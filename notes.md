@@ -4837,13 +4837,18 @@ The note-instrument assertion is a state readout, not a visual claim.
 
 CI: backend=github (ROUTE_DECISION backend=github kind=full runner_label=ubuntu-24.04; push-triggered run 51677414281 on the author repo's test branch, GitHub-hosted `ubuntu-24.04`); single backend: no other backend tried
 
-CF: pending — publication and Cloudflare validation to be filled after the strict pre-publish gates.
+CF: publication `python3 var/autopilot/publish.py compactmachines 0.2.33` opened **PR #3997** (`Update compactmachines 0.2.33`; versions `['0.2.33', '0.2.31', …]`). Cloudflare release validation on that exact published asset:
+`ROUTE_DECISION backend=cloudflare kind=release_validation_result mod=compactmachines version=0.2.33 build=64cd7c56-6c28-4b55-9fa0-f9ac9015a8dd trigger=push_event outcome=success version_id=69e6e5da-bd4f-4702-98c4-23cac1697927 sha256=31851b4d07d76ea2e7dbb4af9e92fa23a4c060703ace29f00b70440c03cd3d4c size=131069`
+`BUILD_UUID=64cd7c56-6c28-4b55-9fa0-f9ac9015a8dd`
+`VERSION_ID=69e6e5da-bd4f-4702-98c4-23cac1697927`
+`LIVE_VALIDATION=PASS mod=compactmachines version=0.2.33 sha256=31851b4d07d76ea2e7dbb4af9e92fa23a4c060703ace29f00b70440c03cd3d4c size_bytes=131069`
+`EXIT:0`
 
 **Package verdict: changed.** 0.2.33: **131,069 B**, SHA-256
 `31851b4d07d76ea2e7dbb4af9e92fa23a4c060703ace29f00b70440c03cd3d4c`, built twice byte-identically
 by the hosted ladder and deployed to the port root by `gh-slice.sh mirror` after sha256/size
 verification (`package-deployed.txt`); `cargo horizon-mod check` exit 0, `fits --build ee172b7`
-exit 0. A publish would be an **Update** of the existing entry.
+exit 0. Published as an **Update** of the existing entry in PR #3997.
 
 **Coverage rows.**
 
@@ -4854,6 +4859,137 @@ exit 0. A publish would be an **Update** of the existing entry.
 
 Skills: superpowers/using-superpowers,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust/rust-best-practices
 
+## Top-up slice 35 (2026-12-25) - `minecraft:custom_name` through the machine block entity back onto the drop (0.2.34)
+
+**Gate (first).** The notes tail carried a `## Next slice` (quoted verbatim before this section
+replaced it):
+
+> Family: **carry `minecraft:custom_name` from a machine item through its block entity and back onto the drop/pick-block** — the remaining coverage row *"`minecraft:custom_name` on the drop -> not ported"*, whose jar evidence is `BoundCompactMachineBlock.java:52` (`be.getCustomName().ifPresent(cn -> stack.set(DataComponents.CUSTOM_NAME, cn))`) and `UnboundCompactMachineEntity.java:89` (`this.customName = tag.read("CustomName", ...)`). Tier fit: `deep` port's room half (`block_drops` and the placed-item component already in hand). Concrete in-game assertion: give an unbound `new_machine` carrying `minecraft:custom_name` with a distinct text, place it, break it in survival, and assert the dropped item's components carry that same custom name while a placed plain machine's drop carries none (the differential), with `SELFTEST=1` inverting the named-drop expectation and ending `EXIT:1`.
+
+Licence gate: `compactmachines: MIT  status=ported -> dispatchable` (exit 0). Dispatch gate:
+`licence -> MIT: ok`; `registry -> OURS on main (status=ported): publish an Update, never an Add`
+(exit 0). Registry state re-read at the gate with `gh`: `main` head **0.2.31** (owners
+`["AdLf0208"]`), PR **#3997** `Update compactmachines 0.2.33` **OPEN** (carries 0.2.33), and
+**0.2.34 unused** (0 occurrences in the entry). Manifest at the gate already at the campaign pin:
+`0.2.33` at `game = "26.4.1"`, `horizon = ee172b7b26ebc080a62d0914363e5e3c4de68c84`,
+`mixins = 4b21053b491513f3991272cca1898e39889de06c` - **no recut** (the version moved to 0.2.34
+with the product change below). Author repo `AdLf0208/compact_machines`, branch
+`test/github-actions-compactmachines`; hosted evidence under
+`../_shared/evidence/github-actions-probes/compactmachines/run-51707961566/`.
+
+**The jar's rule re-derived at the gate (upstream `ports/_shared/upstream/compactmachines`,
+commit `9353542`).** `UnboundCompactMachineEntity.java:38,51,68,75,89` reads
+`DataComponents.CUSTOM_NAME` in `applyImplicitComponents` (so `Level` applies the placed item's
+components onto the block entity), saves that text component as the BE's `"CustomName"` in
+`saveAdditional`/`loadAdditional`, and returns it from `customName()`;
+`BoundCompactMachineBlock.java:52` (`getCloneItemStack`) and `UnboundCompactMachineBlock.java:54`
+copy it back onto the picked item; `BoundCompactMachineBlockEntity.java:43,54,70,78` does the same
+for the bound block entity. At `ee172b7` the pin has `ItemStack::get/set` over a `Component`
+descriptor (`horizon-mod-vocab/src/item/item_stack.rs:495-511`), `text_to_nbt` is the component's
+NBT form (`native_text_nbt.rs:18-53`: a plain literal is the NBT string, a styled name a
+compound), and `block_drops` (v2) carries `block_entity_data` - the surface this slice needs.
+
+**Landed subset.** `src/runtime.rs` (`CUSTOM_NAME_COMPONENT = "minecraft:custom_name"`,
+`CUSTOM_NAME_KEY = "CustomName"`, and the unit test
+`a_machine_forwards_its_custom_name_from_item_to_block_entity_to_drop`), `src/support.rs`
+(`CustomNameTag` component descriptor; `custom_name_of_data`; `machine_data(..., custom_name)`
+writes `"CustomName"`; `remember_machine(..., custom_name)` preserves a saved name when a room
+click/rebind/dye passes `None`; `place_machine` reads `event.stack.get(&CUSTOM_NAME)` and saves it
+on the placed block entity; `block_entity_update_tag` sends `"CustomName"` with the colour;
+`block_drops` sets the vanilla `minecraft:custom_name` component on both machine drops from the
+block entity's saved `"CustomName"`, named or not), one glue test
+`a_machines_custom_name_round_trips_through_its_block_entity` (**99 unit tests total**),
+`horizon-mod.toml` 0.2.34 + description clause, `Cargo.toml` 0.2.34, and `tools/e2e.sh`:
+- a new final phase (`CompactMachinesCustomName`): give a `new_machine` with
+  `minecraft:custom_name="Bedroom Vault Machine"` and the normal template, place it at `0 100 0`,
+  assert `data get block 0 100 0 CustomName` answers that text, break it in survival with a
+  pickaxe, and assert the dropped `new_machine` carries `minecraft:custom_name` with that text;
+  then place a plain machine, break it, and assert its drop carries no `minecraft:custom_name`
+  (the differential);
+- `SELFTEST=1` now inverts **this** named-drop assertion (the note-block inversion was removed -
+  it was proven in run 51677414281), with the `(selftest, must fail)` marker the hosted SELFTEST
+  leg greps.
+`README.md` (packed) was deliberately left unchanged so the delivered package stays byte-identical
+to the tree (`verify-sdk-package.py` "package matches the tree"); `CONTENT.md` (not packed) notes
+the custom name.
+
+**TDD red first, hosted.** Unit red: run **51687215028** (push, `test/github-actions-compactmachines`
+@ `17e8433`): `fmt.log` EXIT:0, `unit.log` **97 passed; 1 failed** of 98 - exactly
+`runtime::tests::a_machine_forwards_its_custom_name_from_item_to_block_entity_to_drop` panicked at
+`src/runtime.rs:3373` (`not yet implemented: RED: the jar's minecraft:custom_name / CustomName
+round-trip`), EXIT:101; e2e skipped by `needs: ladder`. In-game red (product still 0.2.33; only the
+two names + test were added): run **51689651869** (`fa4b22d`), ladder success (97 passed; package
+131,334 B sha `94c87ed2…`), e2e failed exactly at
+`data get block 0 100 0 CustomName: {"chat":["Found no elements matching CustomName"],"ok":true}` ->
+`FAIL: the placed machine's block entity did not save CustomName=Bedroom Vault Machine` + EXIT:1
+(`mirrored: ports/_shared/evidence/github-actions-probes/compactmachines/run-51689651869/`).
+
+**Attempts on the green tree.** Run **51694430368** (`380edeb`) failed the ladder on
+`cargo fmt --check` (one import-order hunk in `src/support.rs:37`: `CUSTOM_NAME_*` sorts before
+`Command as RoomCommand`), EXIT:1, e2e skipped; formatted and re-pushed as `e599764`. Run
+**51697300095** (`e599764`): ladder success (99 passed, fmt/clippy EXIT:0, package 132,481 B sha
+`55decc90…` deployed), e2e failed at a **pre-existing** phase, not the new one:
+`FAIL: the chain exit left the player inside a room (feet 30008 -100 30008)` (config phase, after
+the two PSD exits the player was at the parent room's x/z but had fallen below its floor; the diff
+against the red run contains only the custom-name glue, and the same phase passed in the red run
+and in every earlier slice run). Treated as a harness/chunk-load timing flake; the **same bytes**
+were re-dispatched with `gh workflow run test-pipeline.yml --ref test/github-actions-compactmachines
+-f runner_label=ubuntu-24.04` as run **51707961566**, which is green below.
+
+**Verification (hosted Tier G, run 51707961566, conclusion success, workflow_dispatch on
+`test/github-actions-compactmachines` @ `e599764bf86102171625b1e73a06fecc3c21cc1c`,
+GitHub-hosted `ubuntu-24.04`, game 26.4.1).**
+
+| Step | Result |
+|---|---|
+| unit (`cargo test`) | **99 passed; 0 failed** (the 97 baseline + the runtime rule test + the glue round-trip test) (`unit.log`, `EXIT:0`) |
+| fmt / clippy | `EXIT:0` / `EXIT:0` (0 warnings) (`fmt.log`, `clippy.log`) |
+| package x2 | `BUILD1_SHA256 = BUILD2_SHA256 = 55decc90…`, `BUILD_CMP=identical`, `PACKAGE_SIZE=132481`, `SDK_PIN=ee172b7b26eb…` (`package-build.log`, `package-2.log`, `package-manifest.txt`) |
+| check / fits | `CHECK_EXIT=0` / `FITS_EXIT=0` (`package-check.log`: `compactmachines 0.2.34 (native-mod, format native-1/ee172b7…/4b21053b…, for 26.4.1)`; `package-fits.log`: `ee172b7  made for`) |
+| e2e default | `given new_machine carries minecraft:custom_name=Bedroom Vault Machine`; `data get block 0 100 0 CustomName: … has the following block data: "Bedroom Vault Machine"`; `the placed machine's block entity saved CustomName=Bedroom Vault Machine`; `the broken named machine dropped a new_machine carrying Bedroom Vault Machine`; `the plain machine's drop carried no minecraft:custom_name (the differential)`; `PASS: …` + `EXIT:0` (`e2e-human.log`) |
+| e2e SELFTEST | `(selftest, must fail) expecting the named machine's drop to carry no custom_name, which the block entity copies onto it` -> `FAIL: SELFTEST: the named machine's drop carried minecraft:custom_name=Bedroom Vault Machine, so the inverted claim held and the named-drop assertion is vacuous` + `EXIT:1` (`e2e-selftest.log`; the guard fired because the drop carried the name, i.e. the inverted no-name claim failed as intended) |
+| shot gate | `SHOT_GATE=PASS run=51707961566 mod=compactmachines frames=7` (`verdict.txt`, `shot-gate.txt`) |
+
+Visual: screenshots read-open 7 frame(s), sha256 f7dd40fe8d603e74fd017161adfd2876ec48d6e7edfa50170b69fe577bf2bd26 82a955667298899bca7ec2e1bcc3223afff0f15f1782dd3e1da6114b7e99fb49 8052f8f7afba79bb6143bd3c80a0521423271228af1309e709f16d190b3efb94 43f7e85700fc343715da26b221bf9012ec801a0c9eb9de2ea6aa83d4880b5115 15a69fdeefd4353bf6022308a1819aac743e8ac4849d79c7b494549c5af0249d d4a4cd0c12bddb89591d046a03db6fc9aa4ff52fa0f1165ee47a0bc4ea0fc132 b3332171e43248c82f0b10b338e0a25dc62df12f136c7687058673eefd902fb0, verdict recorded, PNGs deleted
+
+The seven frames (`e2e-shots-51707961566`, mirrored to
+`../_shared/evidence/compactmachines/shots-51707961566/`) were read-open against the parsed
+assertions of the same run; no discrepancy: the item-tint frame shows hotbar slot 0 red and slot
+1 yellow; the machine-tint frame shows the red machine beside the yellow one; the soaryn-room
+frame reads `Internal Size: 45 x 45 x 45  K623-0XZ5-P54R`; the rebound-room frame reads the
+3x3x3 room `9L5T-1PH6-Z6A4`; the rooms-find frame reads the 7x7x7 room `4J02-D4KY-MTT5`, `No
+bound machine at 5 100 5` and `Player 'Player04167' is inside room 4J02-D4KY-MTT5.`; the
+target-forms frame shows `Room [ZZZZ-ZZZZ-ZZZZ] could not be found.` and `No player was found`;
+the upgrades frame shows both `No room upgrades are registered … nothing changed.` refusals and
+`Basic templates are already available: all 8 room templates are built in.` Verdict and hashes
+are in `shots-51707961566/shots-verdict.txt` and `shots-manifest.txt`; the PNGs were deleted
+locally. The custom-name claim is a text/component assertion in the same e2e log, not a visual
+claim (no custom-name frame was captured; the harness screenshots the seven existing readouts).
+Residual PNGs from the earlier failed runs (`shots-50964420598`, `shots-51689651869`,
+`shots-51697300095`) were swept and their sha256 + sizes recorded in
+`../_shared/evidence/SCREENSHOT-HASHES.txt`.
+
+CI: backend=github (ROUTE_DECISION backend=github kind=full runner_label=ubuntu-24.04; route availability-aware least-utilization selected github 18/20; re-dispatched by `gh workflow run test-pipeline.yml` as run 51707961566 on the author repo's test branch); single backend: no other backend tried
+
+**Package verdict: changed.** 0.2.34: **132,481 B**, SHA-256
+`55decc90a5c5b0919efda592f45cd4a953944ec9b705e7f7f754095c16a46835`, built twice byte-identically
+by the hosted ladder and deployed at the port root by `gh-slice.sh mirror` after sha256/size
+verification (`package-deployed.txt`); `cargo horizon-mod check` exit 0, `fits --build ee172b7`
+exit 0. Published as an **Update** of the existing entry (see CF block below).
+
+**Coverage rows.**
+
+| Jar family | Status |
+|---|---|
+| `minecraft:custom_name` from a machine item through its block entity `"CustomName"` and back onto the drop (both machine kinds) | **tested** (hosted: named `new_machine` placed -> `data get block … CustomName` = the text -> survival break -> drop carries `minecraft:custom_name` = the text; plain machine's drop carries none; inverted SELFTEST `EXIT:1`; unit: the names + the glue round-trip) |
+| custom name preserved across a room click / rebind / dye (the block entity keeps its saved `"CustomName"`) | **implemented** in `remember_machine` (preserved when the caller passes `None`); not asserted by a dedicated in-game leg (the click path re-writes the block entity with the preserved name) |
+| pick-block (`getCloneItemStack` with the custom name) | **not ported** - `block_clone_item`/`clone_item_stack` hooks exist at `ee172b7`; next slice candidate |
+| everything earlier | keeps its earlier row |
+
+Skills: superpowers/using-superpowers,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust/rust-best-practices
+
+Read at the boot step: `AGENTS.md`, `ARCHITECTURE.md` §3-§10, this file, the pin's `docs/{modpacks,mods,native-mods}.md`, `ports/_shared/AGENT_MOD_STRUCTURE.md` §0, `ports/_shared/github-actions-pipeline.md`, the source-map row, the ledger row, the upstream `UnboundCompactMachineEntity.java` / `BoundCompactMachineBlock.java` / `UnboundCompactMachineBlock.java` / `BoundCompactMachineBlockEntity.java` at commit `9353542`, the SDK `item_stack.rs` (`Component`, `get`/`set`), `native_text_nbt.rs`, `hooks/{block_clone_item,client_pick,clone_item_stack}.rs`, the port's `src/{runtime,support}.rs` and `tools/e2e.sh`, and the prior runs' mirrored logs.
+
 ## Next slice
 
-Family: **carry `minecraft:custom_name` from a machine item through its block entity and back onto the drop/pick-block** — the remaining coverage row *"`minecraft:custom_name` on the drop -> not ported"*, whose jar evidence is `BoundCompactMachineBlock.java:52` (`be.getCustomName().ifPresent(cn -> stack.set(DataComponents.CUSTOM_NAME, cn))`) and `UnboundCompactMachineEntity.java:89` (`this.customName = tag.read("CustomName", ...)`). Tier fit: `deep` port's room half (`block_drops` and the placed-item component already in hand). Concrete in-game assertion: give an unbound `new_machine` carrying `minecraft:custom_name` with a distinct text, place it, break it in survival, and assert the dropped item's components carry that same custom name while a placed plain machine's drop carries none (the differential), with `SELFTEST=1` inverting the named-drop expectation and ending `EXIT:1`.
+Family: **pick-block (`getCloneItemStack`) for both machine blocks via the `block_clone_item`/`clone_item_stack` hooks** - the gap line is this section's coverage row *"pick-block (`getCloneItemStack` with the custom name) -> not ported"*; the jar's `BoundCompactMachineBlock.java:47-62` and `UnboundCompactMachineBlock.java:44-64` return the item carrying the room code/template, colour and `CustomName`, and `ee172b7` has both `block_clone_item` (`hooks/block_clone_item.rs`: first response owns the result, empty/unregistered suppresses picking) and server-side `clone_item_stack` (`hooks/clone_item_stack.rs`, `include_data` true for Ctrl+pick). Tier fit: `deep` port's room half (the binding/colour/name read paths are already in hand in `support.rs`). Concrete in-game assertion: in creative, place a bound dyed named machine (and a plain unbound one as the differential), aim at it and middle-click pick (`ctl mouse middle click`), then assert the picked hotbar item is `compactmachines:machine` carrying the room code, `machine_color` #B3312C and `minecraft:custom_name` = the given text while the plain machine picks a plain `new_machine` with no `custom_name`; `SELFTEST=1` inverts the named pick expectation and must end `EXIT:1`.

@@ -1,11 +1,11 @@
-# Package receipt — compactmachines 0.2.33
+# Package receipt — compactmachines 0.2.34
 
 | field | value |
 |---|---|
-| version | `0.2.33` |
+| version | `0.2.34` |
 | file | `compactmachines.hmod` |
-| bytes | 131,069 |
-| sha256 | `31851b4d07d76ea2e7dbb4af9e92fa23a4c060703ace29f00b70440c03cd3d4c` |
+| bytes | 132,481 |
+| sha256 | `55decc90a5c5b0919efda592f45cd4a953944ec9b705e7f7f754095c16a46835` |
 | source | this tag — the tree here is the source that produced the archive |
 | game | 26.3 |
 | horizon | `ee172b7b26ebc080a62d0914363e5e3c4de68c84` |
