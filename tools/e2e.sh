@@ -189,8 +189,8 @@ export LC_ALL=C
 # says why.
 trap 'status=$?; echo "ABORT: line $LINENO: $BASH_COMMAND (exit $status)" >&2' ERR
 
-CLONE=/home/adlf/Desktop/all_the_mods_10_rust_rewrite
-PORT=$CLONE/ports/compactmachines
+CLONE=${CLONE:-$PWD}
+PORT=${PORT:-$CLONE}
 # The script's own folder: the hosted runner runs from its checkout, where
 # CLONE's campaign path does not exist.
 TOOLS=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -3363,15 +3363,98 @@ note_stone=$(note_tune minecraft:stone 12)
 echo "  note block on stone (control): '$note_stone'"
 case "$note_stone" in *"minecraft:note_block[instrument=basedrum,note=1,powered=false]"*) ;; \
     *) fail "the stone control note block did not tune/play (state='$note_stone'): the harness note-play path is broken, so the machine result would prove nothing" ;; esac
-if [ "$SELFTEST" = 1 ]; then
-    echo "(selftest, must fail) expecting the note block on new_machine to read the harp (the stone template default), which COW_BELL overrides"
-    case "$note_machine" in *"instrument=harp"*) \
-        fail "SELFTEST: the machine's note block read instrument=harp, so the inverted claim held and the cow-bell assertion is vacuous" ;; esac
-    fail "SELFTEST: expected the note block on new_machine to read instrument=harp (selftest: must fail), got '$note_machine'"
-fi
 case "$note_machine" in *"minecraft:note_block[instrument=cow_bell,note=1,powered=false]"*) ;; \
     *) fail "the note block on new_machine reads '$note_machine', expected minecraft:note_block[instrument=cow_bell,note=1,powered=false]" ;; esac
 NOTE_VERDICT="a note block on new_machine tunes and plays with the cow_bell instrument ('$note_machine') while the stone control stays basedrum ('$note_stone')"
 echo "  note block: $NOTE_VERDICT"
 
-echo "PASS: a taken first site was relocated before the player moved (the occupied block intact, the arrival inside the new room), a new machine made a 7x7x7 room in a 9x9x9 shell, the PSD entered and left it, the crafter made a machine from the tiny recipe that made a 3x3x3 room, one crafted machine per remaining centre ingredient was placed and entered (rooms 5x5x5, 7x7x7, 9x9x9, 11x11x11, 13x13x13, 21x11x21 and 45x45x45), a bound machine carried to the Nether entered the normal room and returned the player to the Nether machine, a tiny machine made a second 3x3x3 room in a 5x5x5 shell, all ten rooms and their bindings survived a relaunch, five nested room entries were allowed while a sixth machine click left the player in place at the depth limit, and five exits returned the player to the first machine, and the PSD's sneaking use moved a room's spawn (a non-sneaking use at the same spot left the next arrival at the centre), and with config/compactmachines.conf's max_allowed_depth = 2 loaded two nested rooms were allowed while a third machine click left the player in place and a sneaking use still set the second room's spawn, and with allow_loops = false a machine bound to the room the player was in left them in place (entries stayed 1) while the same click after a relaunch with allow_loops = true entered the room again (entries 2), and with allow_loops = false a machine bound to room A placed inside a nested room B left the player in place (entries stayed 2) while the same click after a relaunch with allow_loops = true entered room A again (entries 3), and a room first opened from a Nether machine lived in the compact dimension while its exit returned to the Nether machine (the arrival, the persisted store line, the exit and a /compactmachines teleport re-entry after a relaunch), and a room opened from an Overworld machine lived in the registered compact dimension compactmachines:compact_world (the arrival dimension, the shell probes, the persisted store line, the exit back to the Overworld machine and a /compactmachines teleport re-entry after a relaunch), and the compact level carried the jar's own data: the 48-tall machine_void_air layer (machine_void_air at y=0 and y=47, nothing at y=48), the machine biome as the room's own biome (execute if biome matched compactmachines:machine at the spawn and not minecraft:plains; /locate biome is recorded, not assertable), and the room grid inside it (spawn y=1, shell floor y=0, ceiling y=8), with the fixed time carried as the dimension type's flag (the numeric 18000 has no field at this pin; the day_time readback is recorded, not asserted), and the farming template's declared floor was carried into its room (minecraft:grass_block under the spawn, the spawn standing on it) while the normal room's floor at the same position stayed compactmachines:solid_wall (the differential), and in the compact level's void filler a survival player outside the room was hurt down to half a heart (with nausea, slowness and blindness) only while the damage_oob gamerule was on (with it off, no damage across the same wait) while a player inside the room kept their health across that wait (the differential), and a survival player found in the compact level's filler with allow_survival_oob = false was teleported to their respawn point in the Overworld while a creative player (allow_creative_oob = true) and a survival player with allow_survival_oob = true both stayed in the filler (the two differentials), and a player saved outside every room in a water column (not the filler) was escaped to the respawn point on join with allow_survival_oob = false while a creative player and a survival player with the rule true stayed in the compact level after their relaunches (the two differentials), and after a relaunch inside a known room /compactmachines info named that room's code and owner from the jar's player attachment (the room's own code, the owner read as the player's uuid), while a player who joined outside every room carried none, and with no relaunch the attachment followed a machine entry from the Overworld, a nested entry and both exits (each info reply named the room the player was in, and the last exit left no attachment line), and a dimension change out of the compact level reset the entry history (after entering a room the readout and the world file held one entry, a teleport inside the compact level kept the chain, and a teleport to the Overworld left entries = 0 and no history line), and after a /tp into a known room's interior with no machine click and no relaunch the attachment named that room and its owner while a second /tp into another room named the second, and a cow summoned outside every room in the compact level was kept out at the join (no cow within 32 blocks) while the same summon inside a known room joined (one cow, the differential), and a spawner outside every room spawned no cow (the pre-spawn veto cancelled it before the mob existed) while the same spawner inside room B spawned one (the differential), and with after_use = break a successful exit kept the PSD while damage_psd_on_exit was off and consumed it with the rule on, while after_use = do_nothing kept it after a relaunch (the differentials), and the jar's room commands were carried: a rebound machine opened the other room, an unbound machine made a fresh room, and eject cleared the entry chain and landed the player at the Overworld spawn with no respawn point and at the respawn point with one, and the jar's last two command words were read out: upgrades refused every id and left the held machine item's components alone, enable_basic_templates answered that all eight templates are already available, and give new tiny still gave its template item, and the jar's rooms subcommands were read out with two rooms A and B: the summary counted both, find chunk named each room from its own column and refused an empty chunk, find connected_to named room A from machine A and refused a non-machine position, and find player named room A from inside it and was refused from the Overworld, and the jar's player-target forms of give and teleport were read out: give @s new tiny gave a tiny machine item, give @s existing gave a machine carrying room A's code, teleport @s moved the player into room A (the info room line named A), an unknown room was refused without a move, and a selector matching nobody online was refused by the dispatcher, and a powered piston did not push a machine (it stayed at its position) while an identical piston pushed a stone block one block east (the differential), and a machine whose world-file line was deleted still opened its room (the block entity was read and the store adopted it) while a machine carrying nothing made a fresh room and a tiny machine whose pending line was deleted still made its 3x3x3 room (the template was read), and a machine broken in survival after its world-file line was deleted dropped its item carrying the room code and the machine colour from the block entity (the normal template's #FBF236; the differential machine with its line intact dropped the same item carrying the tiny template's #C95B13, and a machine with no block data dropped a plain one, and an unbound machine broken in survival dropped its new_machine carrying its tiny template and #C95B13 colour while a machine with no saved data dropped the white default, and a red dye used on a normal machine was consumed by exactly one and its broken drop carried the dye's #B3312C while the same machine without the dye kept the template's #FBF236, and a red-dyed machine and an undyed one side by side drew their model tinted (one offscreen frame's pixels: the dyed machine's frame red, the undyed one's yellow), and the machine items in the hotbar drew their icons tinted from their machine_color components (one offscreen frame's hotbar band: the red-dyed item's icon red, the normal one's yellow), and a note block on a new_machine tuned and played with the cow_bell instrument while a stone control stayed basedrum"
+echo "== minecraft:custom_name travels from the item through the block entity to the drop =="
+# The jar's UnboundCompactMachineEntity.applyImplicitComponents / loadAdditional /
+# collectImplicitComponents and BoundCompactMachineBlock.getCloneItemStack carry
+# DataComponents.CUSTOM_NAME (saved as "CustomName" in the block entity's NBT)
+# from a named machine item onto its placed block entity and back onto the drop.
+# Give an unbound new_machine carrying a distinct custom name, place it, read the
+# block entity, break it in survival, and assert the drop has that name while a
+# plain machine's drop has none (the differential).
+JOIN_WORLD=CompactMachinesCustomName
+relaunch
+arena
+ctl command "gamemode creative @s" >/dev/null
+ctl command "clear @s" >/dev/null || true
+CNAME="Bedroom Vault Machine"
+ctl command "item replace entity @s hotbar.0 with compactmachines:new_machine[minecraft:custom_name=\"$CNAME\",compactmachines:room_template=\"compactmachines:normal\"] 1" >/dev/null \
+    || fail "the harness could not give a named new_machine"
+ctl wait 4
+ctl inventory | jq -e --arg name "$CNAME" '
+    [.hotbar[], .main[] | select(.item == "compactmachines:new_machine")] as $m
+    | ($m | length) == 1
+      and (($m[0].components // "") | contains("minecraft:custom_name"))
+      and (($m[0].components // "") | contains($name))' >/dev/null \
+    || fail "the given new_machine carried no custom_name $CNAME: $(ctl inventory | jq -c '{hotbar, main}')"
+echo "  given new_machine carries minecraft:custom_name=$CNAME"
+ctl select 1 >/dev/null || fail "the named new_machine did not select"
+ctl command "execute in minecraft:overworld run tp @s 0.5 100 2.5" >/dev/null
+ctl wait 4
+ctl look-at-block 0 99 0 up >/dev/null || fail "cannot aim at the floor under 0,100,0"
+ctl wait 2
+ctl place 0 100 0 >/dev/null || fail "cannot place the named machine at 0,100,0"
+ctl wait 6
+expect_block 0 100 0 compactmachines:new_machine
+name_be=$(ctl command "execute in minecraft:overworld run data get block 0 100 0 CustomName" 2>&1 | tr -d '\n')
+echo "  data get block 0 100 0 CustomName: $name_be"
+case "$name_be" in *"$CNAME"*) ;; \
+    *) fail "the placed machine's block entity did not save CustomName=$CNAME: $name_be" ;; esac
+echo "  the placed machine's block entity saved CustomName=$CNAME"
+ctl command "clear @s compactmachines:new_machine" >/dev/null || true
+ctl command "item replace entity @s hotbar.8 with minecraft:diamond_pickaxe 1" >/dev/null \
+    || fail "the harness could not put the pickaxe in the hotbar"
+ctl command "gamemode survival @s" >/dev/null
+ctl select 9 >/dev/null || fail "hotbar slot 9 did not select before the named break"
+ctl wait 4
+break_reply=$(ctl break 0 100 0 --timeout 60) \
+    || fail "breaking the named machine at 0,100,0 failed: $break_reply"
+echo "  break 0 100 0 (named): $break_reply"
+ctl wait 10
+ctl collect 8 >/dev/null || true
+ctl wait 10
+named_carried=0
+if ctl inventory | jq -e --arg name "$CNAME" '
+    [.hotbar[], .main[] | select(.item == "compactmachines:new_machine")] as $m
+    | ($m | length) == 1
+      and (($m[0].components // "") | contains("minecraft:custom_name"))
+      and (($m[0].components // "") | contains($name))' >/dev/null; then
+    named_carried=1
+fi
+if [ "$SELFTEST" = 1 ]; then
+    echo "(selftest, must fail) expecting the named machine's drop to carry no custom_name, which the block entity copies onto it"
+    [ "$named_carried" = 0 ] \
+        || fail "SELFTEST: the named machine's drop carried minecraft:custom_name=$CNAME, so the inverted claim held and the named-drop assertion is vacuous"
+    fail "SELFTEST: expected no custom_name on the named machine's drop (selftest: must fail), got '$CNAME'"
+fi
+[ "$named_carried" = 1 ] \
+    || fail "the named machine's drop carried no minecraft:custom_name=$CNAME (the block entity did not forward it): $(ctl inventory | jq -c '{hotbar, main}')"
+echo "  the broken named machine dropped a new_machine carrying $CNAME"
+
+# Differential: a plain machine placed from an unnamed item drops no custom_name.
+ctl command "gamemode creative @s" >/dev/null
+ctl command "clear @s compactmachines:new_machine" >/dev/null || true
+place_machine 4 100 0 normal
+ctl command "clear @s compactmachines:new_machine" >/dev/null || true
+ctl command "gamemode survival @s" >/dev/null
+ctl command "execute in minecraft:overworld run tp @s 4.5 100 2.5" >/dev/null
+ctl select 9 >/dev/null || fail "hotbar slot 9 did not select before the plain break"
+ctl wait 4
+break_reply=$(ctl break 4 100 0 --timeout 60) \
+    || fail "breaking the plain machine at 4,100,0 failed: $break_reply"
+echo "  break 4 100 0 (plain): $break_reply"
+ctl wait 10
+ctl collect 8 >/dev/null || true
+ctl wait 10
+ctl inventory | jq -e '
+    [.hotbar[], .main[] | select(.item == "compactmachines:new_machine")] as $m
+    | ($m | length) == 1
+      and (($m[0].components // "") | contains("minecraft:custom_name") | not)' >/dev/null \
+    || fail "the plain machine's drop carried a custom_name: $(ctl inventory | jq -c '{hotbar, main}')"
+echo "  the plain machine's drop carried no minecraft:custom_name (the differential)"
+
+echo "PASS: a taken first site was relocated before the player moved (the occupied block intact, the arrival inside the new room), a new machine made a 7x7x7 room in a 9x9x9 shell, the PSD entered and left it, the crafter made a machine from the tiny recipe that made a 3x3x3 room, one crafted machine per remaining centre ingredient was placed and entered (rooms 5x5x5, 7x7x7, 9x9x9, 11x11x11, 13x13x13, 21x11x21 and 45x45x45), a bound machine carried to the Nether entered the normal room and returned the player to the Nether machine, a tiny machine made a second 3x3x3 room in a 5x5x5 shell, all ten rooms and their bindings survived a relaunch, five nested room entries were allowed while a sixth machine click left the player in place at the depth limit, and five exits returned the player to the first machine, and the PSD's sneaking use moved a room's spawn (a non-sneaking use at the same spot left the next arrival at the centre), and with config/compactmachines.conf's max_allowed_depth = 2 loaded two nested rooms were allowed while a third machine click left the player in place and a sneaking use still set the second room's spawn, and with allow_loops = false a machine bound to the room the player was in left them in place (entries stayed 1) while the same click after a relaunch with allow_loops = true entered the room again (entries 2), and with allow_loops = false a machine bound to room A placed inside a nested room B left the player in place (entries stayed 2) while the same click after a relaunch with allow_loops = true entered room A again (entries 3), and a room first opened from a Nether machine lived in the compact dimension while its exit returned to the Nether machine (the arrival, the persisted store line, the exit and a /compactmachines teleport re-entry after a relaunch), and a room opened from an Overworld machine lived in the registered compact dimension compactmachines:compact_world (the arrival dimension, the shell probes, the persisted store line, the exit back to the Overworld machine and a /compactmachines teleport re-entry after a relaunch), and the compact level carried the jar's own data: the 48-tall machine_void_air layer (machine_void_air at y=0 and y=47, nothing at y=48), the machine biome as the room's own biome (execute if biome matched compactmachines:machine at the spawn and not minecraft:plains; /locate biome is recorded, not assertable), and the room grid inside it (spawn y=1, shell floor y=0, ceiling y=8), with the fixed time carried as the dimension type's flag (the numeric 18000 has no field at this pin; the day_time readback is recorded, not asserted), and the farming template's declared floor was carried into its room (minecraft:grass_block under the spawn, the spawn standing on it) while the normal room's floor at the same position stayed compactmachines:solid_wall (the differential), and in the compact level's void filler a survival player outside the room was hurt down to half a heart (with nausea, slowness and blindness) only while the damage_oob gamerule was on (with it off, no damage across the same wait) while a player inside the room kept their health across that wait (the differential), and a survival player found in the compact level's filler with allow_survival_oob = false was teleported to their respawn point in the Overworld while a creative player (allow_creative_oob = true) and a survival player with allow_survival_oob = true both stayed in the filler (the two differentials), and a player saved outside every room in a water column (not the filler) was escaped to the respawn point on join with allow_survival_oob = false while a creative player and a survival player with the rule true stayed in the compact level after their relaunches (the two differentials), and after a relaunch inside a known room /compactmachines info named that room's code and owner from the jar's player attachment (the room's own code, the owner read as the player's uuid), while a player who joined outside every room carried none, and with no relaunch the attachment followed a machine entry from the Overworld, a nested entry and both exits (each info reply named the room the player was in, and the last exit left no attachment line), and a dimension change out of the compact level reset the entry history (after entering a room the readout and the world file held one entry, a teleport inside the compact level kept the chain, and a teleport to the Overworld left entries = 0 and no history line), and after a /tp into a known room's interior with no machine click and no relaunch the attachment named that room and its owner while a second /tp into another room named the second, and a cow summoned outside every room in the compact level was kept out at the join (no cow within 32 blocks) while the same summon inside a known room joined (one cow, the differential), and a spawner outside every room spawned no cow (the pre-spawn veto cancelled it before the mob existed) while the same spawner inside room B spawned one (the differential), and with after_use = break a successful exit kept the PSD while damage_psd_on_exit was off and consumed it with the rule on, while after_use = do_nothing kept it after a relaunch (the differentials), and the jar's room commands were carried: a rebound machine opened the other room, an unbound machine made a fresh room, and eject cleared the entry chain and landed the player at the Overworld spawn with no respawn point and at the respawn point with one, and the jar's last two command words were read out: upgrades refused every id and left the held machine item's components alone, enable_basic_templates answered that all eight templates are already available, and give new tiny still gave its template item, and the jar's rooms subcommands were read out with two rooms A and B: the summary counted both, find chunk named each room from its own column and refused an empty chunk, find connected_to named room A from machine A and refused a non-machine position, and find player named room A from inside it and was refused from the Overworld, and the jar's player-target forms of give and teleport were read out: give @s new tiny gave a tiny machine item, give @s existing gave a machine carrying room A's code, teleport @s moved the player into room A (the info room line named A), an unknown room was refused without a move, and a selector matching nobody online was refused by the dispatcher, and a powered piston did not push a machine (it stayed at its position) while an identical piston pushed a stone block one block east (the differential), and a machine whose world-file line was deleted still opened its room (the block entity was read and the store adopted it) while a machine carrying nothing made a fresh room and a tiny machine whose pending line was deleted still made its 3x3x3 room (the template was read), and a machine broken in survival after its world-file line was deleted dropped its item carrying the room code and the machine colour from the block entity (the normal template's #FBF236; the differential machine with its line intact dropped the same item carrying the tiny template's #C95B13, and a machine with no block data dropped a plain one, and an unbound machine broken in survival dropped its new_machine carrying its tiny template and #C95B13 colour while a machine with no saved data dropped the white default, and a red dye used on a normal machine was consumed by exactly one and its broken drop carried the dye's #B3312C while the same machine without the dye kept the template's #FBF236, and a red-dyed machine and an undyed one side by side drew their model tinted (one offscreen frame's pixels: the dyed machine's frame red, the undyed one's yellow), and the machine items in the hotbar drew their icons tinted from their machine_color components (one offscreen frame's hotbar band: the red-dyed item's icon red, the normal one's yellow), and a note block on a new_machine tuned and played with the cow_bell instrument while a stone control stayed basedrum, and a named new_machine carried minecraft:custom_name into its placed block entity's CustomName and back onto its broken drop while a plain machine's drop carried none"

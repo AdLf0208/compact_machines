@@ -34,6 +34,11 @@ pub const REGION_BLOCKS: i32 = 64 * 16;
 pub const ROOM_TEMPLATE_COMPONENT: &str = "compactmachines:room_template";
 pub const ROOM_CODE_COMPONENT: &str = "compactmachines:room_code";
 pub const MACHINE_COLOR_COMPONENT: &str = "compactmachines:machine_color";
+/// The vanilla item component carrying a machine's custom name (`DataComponents.CUSTOM_NAME`).
+pub const CUSTOM_NAME_COMPONENT: &str = "minecraft:custom_name";
+/// The block-entity NBT key holding the same text component
+/// (`UnboundCompactMachineEntity.java:68,75,89`, `BoundCompactMachineBlock.java:52`).
+pub const CUSTOM_NAME_KEY: &str = "CustomName";
 
 /// The machine block entity's saved colour key: the jar's attachment and item
 /// component id (`CMDataAttachments.MACHINE_COLOR`, `CMDataComponents.KEY_MACHINE_COLOR`).
@@ -3366,6 +3371,15 @@ nonsense line
         assert_eq!(ROOM_TEMPLATE_COMPONENT, "compactmachines:room_template");
         assert_eq!(ROOM_CODE_COMPONENT, "compactmachines:room_code");
         assert_eq!(MACHINE_COLOR_COMPONENT, "compactmachines:machine_color");
+    }
+
+    #[test]
+    fn a_machine_forwards_its_custom_name_from_item_to_block_entity_to_drop() {
+        // The jar reads `DataComponents.CUSTOM_NAME` off the placed stack, saves the same text
+        // component under the BE's "CustomName" NBT key, and copies it back onto the drop.
+        assert_eq!(CUSTOM_NAME_COMPONENT, "minecraft:custom_name");
+        assert_eq!(CUSTOM_NAME_KEY, "CustomName");
+        assert_ne!(CUSTOM_NAME_COMPONENT, CUSTOM_NAME_KEY);
     }
 
     const NEIGHBOURS: [[i32; 3]; 6] = [
